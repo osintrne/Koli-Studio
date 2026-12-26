@@ -1,0 +1,764 @@
+// Come si vede una conversazione: le domande, i pensieri mentre nascono, i passi, le
+// richieste di permesso e le risposte.
+use text
+use time
+use "ui.koli"
+use "mark.koli"
+use "syntax.koli"
+use "agent.koli"
+use "tools.koli"
+use "diff.koli"
+use "chat.koli"
+
+fn column() -> f64 {
+    return 720.0
+}
+
+// ---- Le misure
+
+// Un testo che sta ancora arrivando: un segno aperto e non ancora chiuso si chiude da sé, così
+// il codice e il grassetto si vedono subito come saranno.
+fn mended(s: str) -> str {
+    let from = (text.last_index_of(s, "\n") else -1) + 1
+    let row = slice(s, from, len(s))
+    // Dentro un blocco di codice i segni sono codice.
+    if starts_with(trim(row), "```") or text.count(s, "```") % 2 == 1 { return s }
+    if text.count(row, "`") % 2 == 1 {
+        if ends_with(row, "`") { return slice(s, 0, len(s) - 1) }
+        return s + "`"
+    }
+    if text.count(row, "**") % 2 == 1 {
+        if ends_with(row, "**") { return slice(s, 0, len(s) - 2) }
+        return trim(s) + "**"
+    }
+    return s
+}
+
+fn page_of(said: str, wide: f64, growing: bool) -> mark.Page {
+    if not growing { return mark.build(said, wide) }
+    var page = mark.build(mended(said), wide)
+    page.from = said
+    return page
+}
+
+// Prepara i testi di un messaggio per una colonna larga `w`.
+fn lay(m: mut chat.Message, w: f64) {
+    var wide = w
+    if m.who < 0 { wide = w * 0.82 - 32.0 }
+    let body = m.reply.body
+    if m.page.wide != wide or m.page.from != body { m.page = page_of(body, wide, m.took == -1) }
+    let failed = m.reply.failed
+    if failed != "" and (m.wrong.wide != wide or m.wrong.from != failed) {
+        m.wrong = mark.build(failed, wide)
+        m.wrong.wrong = true
+    }
+    if m.who < 0 { return }
+    while len(m.pages) < len(m.reply.steps) { push(mut m.pages, mark.empty()) }
+    if m.took >= 0 and not m.open { return }
+    for i in 0..len(m.reply.steps) {
+        let kind = m.reply.steps[i].kind
+        if kind != "think" and kind != "say" { continue }
+        let said = m.reply.steps[i].about
+        // A lavoro finito i pensieri rientrano, come il testo degli altri passi.
+        var room = wide
+        if kind == "think" and m.took >= 0 { room = wide - 34.0 }
+        if m.pages[i].wide == room and m.pages[i].from == said { continue }
+        m.pages[i] = page_of(said, room, m.reply.steps[i].state == 0)
+        m.pages[i].quiet = kind == "think"
+    }
+    for a in copy(m.reply.asks) {
+        if a.kind != 3 { continue }
+        if m.plan.wide != wide - 40.0 or m.plan.from != a.body { m.plan = mark.build(a.body, wide - 40.0) }
+    }
+}
+
+// Quanto si vede di un pensiero mentre nasce.
+fn window_high() -> f64 {
+    return 170.0
+}
+
+fn step_high(m: chat.Message, i: i64) -> f64 {
+    let s = m.reply.steps[i]
+    if s.kind == "think" {
+        if s.state == 0 {
+            if s.about == "" { return 34.0 }
+            return 34.0 + min(window_high(), m.pages[i].high) + 8.0
+        }
+        if m.took >= 0 {
+            if s.about == "" { return 0.0 }
+            if s.open { return m.pages[i].high + 16.0 }
+            // Prima di un testo serve un poco d'aria in più.
+            if i + 1 < len(m.reply.steps) {
+                if m.reply.steps[i + 1].kind == "say" { return 37.0 }
+            }
+            return 30.0
+        }
+        if s.about == "" and s.took < 400 { return 0.0 }
+        if s.open { return 34.0 + m.pages[i].high + 12.0 }
+        return 34.0
+    }
+    if s.kind == "say" { return m.pages[i].high + 12.0 }
+    if s.kind == "task" and s.state < 2 { return 0.0 }
+    var h = 30.0
+    if s.kind == "agent" and s.state == 0 and s.more != "" and not s.open { h += 20.0 }
+    if s.open and s.more != "" { h += to_f64(min(14, text.count(s.more, "\n") + 1)) * 18.0 + 28.0 }
+    if s.shot >= 0 { h += shot_high(s.shot) + 10.0 }
+    return h
+}
+
+fn shot_high(pic: i64) -> f64 {
+    let size = ui.picture_size(pic)
+    if size[0] == 0 { return 0.0 }
+    return min(200.0, 320.0 * to_f64(size[1]) / to_f64(size[0]))
+}
+
+// Una risposta di koli: il solo passo è il comando, e si vede al posto del tempo.
+fn plain(m: chat.Message) -> bool {
+    if len(m.reply.steps) != 1 { return false }
+    return m.reply.steps[0].kind == "koli"
+}
+
+// Se in cima si vede quanto è durata. Un errore senza passi si spiega da solo.
+fn timed(m: chat.Message) -> bool {
+    if m.took == -1 { return false }
+    if len(m.reply.steps) > 0 { return true }
+    return m.took != 0 and m.reply.failed == ""
+}
+
+// Mentre lavora: se in fondo serve il segno di chi sta pensando, perché non si muove altro.
+fn waiting(m: chat.Message) -> bool {
+    if m.took != -1 or len(m.reply.asks) > 0 { return false }
+    if trim(m.reply.body) != "" { return false }
+    let last = len(m.reply.steps) - 1
+    if last < 0 { return true }
+    return m.reply.steps[last].state != 0
+}
+
+fn ask_high(m: chat.Message, a: agent.Ask) -> f64 {
+    if a.kind == 2 {
+        var h = 20.0
+        for q in a.questions { h += 34.0 + to_f64(len(q.names)) * 46.0 + 8.0 }
+        return h + 44.0
+    }
+    if a.kind == 3 { return m.plan.high + 40.0 + 52.0 }
+    let rows = min(8, text.count(trim(a.body), "\n") + 1)
+    var h = 36.0 + to_f64(rows) * 19.0 + 52.0
+    if a.about != "" and a.about != a.body { h += 20.0 }
+    return h
+}
+
+// Quanto è alto un messaggio; va chiamata dopo `lay`.
+fn high(m: chat.Message) -> f64 {
+    if m.who < 0 {
+        if folded(m) { return 30.0 }
+        var h = m.page.high + 20.0
+        if len(m.pins) > 0 { h += pins_high(m.pins) + 8.0 }
+        return h
+    }
+    var h = 0.0
+    if timed(m) or plain(m) { h += 32.0 }
+    if (m.open or m.took == -1) and not plain(m) {
+        for i in 0..len(m.reply.steps) { h += step_high(m, i) }
+        if len(m.reply.steps) > 0 { h += 8.0 }
+    }
+    if waiting(m) { h += 34.0 }
+    for a in m.reply.asks { h += ask_high(m, a) + 10.0 }
+    if m.reply.body != "" { h += m.page.high + 4.0 }
+    if remedy(m) != "" {
+        h += 52.0
+    } else if m.reply.failed != "" {
+        h += m.wrong.high + 6.0
+        if needs_login(m) { h += 44.0 }
+    }
+    if m.took >= 0 {
+        let n = len(touched(m))
+        if n > 0 { h += to_f64(n) * 42.0 + 8.0 }
+        h += 32.0
+    }
+    return h
+}
+
+// Il comando che rimette a posto le cose, se il programma manca o è troppo vecchio.
+fn remedy(m: chat.Message) -> str {
+    if m.reply.failed == "install" { return ui.install_line(m.who) }
+    if m.reply.failed != "update" { return "" }
+    if m.who == 0 { return "claude update" }
+    return ui.install_line(m.who)
+}
+
+fn needs_login(m: chat.Message) -> bool {
+    let low = text.lower(m.reply.failed)
+    return starts_with(low, "accedi a") or text.contains(low, "login") or text.contains(low, "log in") or text.contains(low, "sign in") or text.contains(low, "unauthorized") or text.contains(low, "401")
+}
+
+// La domanda che un agente fa all'altro: si legge solo se si vuole.
+fn folded(m: chat.Message) -> bool {
+    return m.from != "" and not m.open and len(m.reply.body) > 300
+}
+
+// I file modificati in un messaggio, ognuno una volta sola.
+struct Touched {
+    path: str,
+    about: str,
+    plus: i64,
+    minus: i64,
+}
+
+fn touched(m: chat.Message) -> [Touched] {
+    var out: [Touched] = []
+    for s in m.reply.steps {
+        if (s.kind != "edit" and s.kind != "write") or s.state >= 2 or s.path == "" { continue }
+        // Il piano di Claude Code è un appunto suo, non un file del progetto.
+        if text.contains(s.path, "/.claude/plans/") { continue }
+        var at = -1
+        for i in 0..len(out) {
+            if out[i].path == s.path { at = i }
+        }
+        if at < 0 {
+            push(mut out, Touched(path: s.path, about: s.about, plus: s.plus, minus: s.minus))
+        } else {
+            out[at].plus += s.plus
+            out[at].minus += s.minus
+        }
+    }
+    return out
+}
+
+fn counts(u: ui.Ui, plus: i64, minus: i64, x: f64, y: f64, size: f64) -> f64 {
+    if plus == 0 and minus == 0 { return 0.0 }
+    let a = "+" + to_str(plus)
+    let b = "−" + to_str(minus)
+    let w = ui.text_width(a, 0, size)
+    ui.write(a, x, y, 0, size, u.t.good)
+    ui.write(b, x + w + 6.0, y, 0, size, u.t.bad)
+    return w + 6.0 + ui.text_width(b, 0, size)
+}
+
+// ---- I pezzi
+
+fn pins_high(pins: [chat.Pin]) -> f64 {
+    for p in pins {
+        if p.pic >= 0 { return 110.0 }
+    }
+    return 30.0
+}
+
+// Le immagini e i file attaccati, da destra verso sinistra se `right`.
+fn show_pins(u: ui.Ui, pins: [chat.Pin], x: f64, y: f64, w: f64, right: bool) {
+    let h = pins_high(pins)
+    var at = x
+    if right { at = x + w }
+    for p in pins {
+        var wide = 0.0
+        let name = text.replace(p.path, "\\", "/")
+        let short = slice(name, (text.last_index_of(name, "/") else -1) + 1, len(name))
+        if p.pic >= 0 {
+            wide = min(200.0, max(60.0, h * p.w / max(1.0, p.h)))
+        } else {
+            wide = ui.text_width(short, 0, 12.5) + 40.0
+        }
+        if right { at -= wide }
+        if p.pic >= 0 {
+            // Riempie il riquadro senza deformarsi.
+            ui.enter_plain(at, y, wide, h)
+            let k = max(wide / p.w, h / p.h)
+            ui.picture(p.pic, at + (wide - p.w * k) / 2.0, y + (h - p.h * k) / 2.0, p.w * k, p.h * k, 0.0)
+            ui.unclip()
+            ui.corners(at, y, wide, h, 12.0, u.t.frame)
+        } else {
+            ui.rect(at, y + h - 30.0, wide, 30.0, 10.0, u.t.raised)
+            ui.icon(syntax.icon_of(short), at + 17.0, y + h - 15.0, 15.0, u.t.leaf)
+            ui.write(short, at + 30.0, y + h - 15.0, 0, 12.5, u.t.soft)
+        }
+        if right {
+            at -= 8.0
+        } else {
+            at += wide + 8.0
+        }
+    }
+}
+
+// Il testo che uno strumento ha risposto.
+fn output(u: ui.Ui, more: str, x: f64, y: f64, w: f64) -> f64 {
+    let rows = split(more, "\n")
+    let n = min(14, len(rows))
+    let h = to_f64(n) * 18.0 + 20.0
+    ui.rect(x, y, w, h, 12.0, ui.alpha(u.t.ink, 0.045))
+    ui.clip(x, y, w - 8.0, h)
+    let from = len(rows) - n
+    for j in 0..n { ui.write(rows[from + j], x + 14.0, y + 19.0 + to_f64(j) * 18.0, 3, 12.0, u.t.soft) }
+    ui.unclip()
+    return h
+}
+
+// I passi, uno sotto l'altro. Ritorna quanto spazio hanno preso.
+fn show_steps(u: mut ui.Ui, m: mut chat.Message, k: i64, x: f64, y: f64, w: f64, top: f64, bottom: f64, now: i64) -> f64 {
+    var at = y
+    for i in 0..len(m.reply.steps) {
+        let h = step_high(m, i)
+        if h == 0.0 { continue }
+        if at + h > top - 40.0 and at < bottom + 40.0 { show_step(mut u, mut m, i, k + 1000 + i * 10, k + 100000 + i * 3500, x, at, w, top, bottom, now) }
+        at += h
+    }
+    return at - y
+}
+
+fn show_step(u: mut ui.Ui, m: mut chat.Message, i: i64, k: i64, pk: i64, x: f64, y: f64, w: f64, top: f64, bottom: f64, now: i64) {
+    let s = m.reply.steps[i]
+    if s.kind == "say" {
+        let link = mark.show(mut u, m.pages[i], pk, x, y, top, bottom)
+        if link != "" { ui.order(mut u, "link", link, 0) }
+        return
+    }
+    if s.kind == "think" {
+        show_thought(mut u, mut m, i, k, pk, x, y, w, top, bottom, now)
+        return
+    }
+    let middle = y + 15.0
+    let file = s.path != ""
+    let can_open = file or s.more != ""
+    if can_open {
+        if ui.press(mut u, k, x, y + 1.0, w, 28.0) {
+            if file and (s.kind == "edit" or s.kind == "write" or s.kind == "read") {
+                ui.order(mut u, "open", s.path, 0)
+            } else {
+                m.reply.steps[i].open = not s.open
+            }
+        }
+        let here = ui.over(u, k, x, y + 1.0, w, 28.0)
+        ui.glow(mut u, k, x - 6.0, y + 1.0, w + 12.0, 28.0, 9.0, here)
+    }
+    if s.state == 0 {
+        ui.busy(u, x + 11.0, middle)
+    } else {
+        var tone = u.t.faint
+        var look = tools.icon_of(s.tool, s.kind)
+        if s.state == 2 { tone = u.t.bad }
+        if s.state == 3 { look = "deny" }
+        ui.icon(look, x + 11.0, middle, 17.0, tone)
+    }
+    var left = x + 34.0
+    if file {
+        ui.icon(syntax.icon_of(s.path), left + 7.0, middle, 15.0, u.t.leaf)
+        left += 22.0
+    }
+    var style = 0
+    var size = 13.0
+    if s.kind == "run" or s.kind == "search" or s.kind == "koli" {
+        style = 3
+        size = 12.0
+    }
+    var room = x + w - 8.0 - left
+    if s.plus + s.minus > 0 { room -= 90.0 }
+    var tone = u.t.soft
+    if s.state == 0 { tone = u.t.ink }
+    let about = trim(text.replace(s.about, "\n", " "))
+    ui.line_of(about, left, middle, room, style, size, tone, u.t.frame)
+    if s.plus + s.minus > 0 {
+        let after = left + min(room, ui.text_width(about, style, size)) + 10.0
+        let _ = counts(u, s.plus, s.minus, after, middle, 12.0)
+    }
+    var at = y + 30.0
+    if s.kind == "agent" and s.state == 0 and s.more != "" and not s.open {
+        // L'ultima cosa che sta facendo il sub-agent.
+        let rows = split(s.more, "\n")
+        ui.line_of(rows[len(rows) - 1], x + 34.0, at + 7.0, w - 42.0, 0, 12.0, u.t.faint, u.t.frame)
+        at += 20.0
+    }
+    if s.open and s.more != "" { at += output(u, s.more, x + 26.0, at + 2.0, w - 26.0) + 8.0 }
+    if s.shot >= 0 {
+        let size_of = ui.picture_size(s.shot)
+        let tall = shot_high(s.shot)
+        let wide = tall * to_f64(size_of[0]) / max(1.0, to_f64(size_of[1]))
+        ui.picture(s.shot, x + 34.0, at + 4.0, wide, tall, 10.0)
+        if ui.press(mut u, k + 2, x + 34.0, at + 4.0, wide, tall) { ui.order(mut u, "zoom", "", s.shot) }
+    }
+}
+
+// Un pensiero: il segno che gira e sotto le parole mentre arrivano. Finito, si richiude in
+// una riga; premendola si rilegge.
+fn show_thought(u: mut ui.Ui, m: mut chat.Message, i: i64, k: i64, pk: i64, x: f64, y: f64, w: f64, top: f64, bottom: f64, now: i64) {
+    let s = m.reply.steps[i]
+    if m.took >= 0 {
+        // A lavoro finito è un passo come gli altri: la prima riga, e tutto se lo si tocca.
+        if ui.press(mut u, k + 4, x, y + 1.0, w, 28.0) { m.reply.steps[i].open = not s.open }
+        let over = ui.over(u, k + 4, x, y + 1.0, w, 28.0)
+        ui.glow(mut u, k + 4, x - 6.0, y + 1.0, w + 12.0, 28.0, 9.0, over)
+        ui.icon("brain", x + 11.0, y + 15.0, 17.0, u.t.faint)
+        if s.open {
+            let link = mark.show(mut u, m.pages[i], pk, x + 34.0, y + 3.0, top, bottom)
+            if link != "" { ui.order(mut u, "link", link, 0) }
+        } else {
+            let rows = split(trim(text.replace(s.about, "`", "")), "\n")
+            ui.line_of(rows[0], x + 34.0, y + 15.0, w - 42.0, 0, 13.0, u.t.soft, u.t.frame)
+        }
+        return
+    }
+    let middle = y + 16.0
+    var spent = s.took
+    if s.state == 0 { spent = now - s.began }
+    let wide = ui.loader(mut u, k, x, middle, min(s.state, 1), spent)
+    let page_high = m.pages[i].high
+    if s.state == 0 {
+        if s.about == "" { return }
+        // Si vede la fine, che scorre in su man mano che cresce.
+        let view = min(window_high(), page_high)
+        let slide = ui.ease_from(mut u, k + 3, 0.0, max(0.0, page_high - view), 9.0)
+        ui.enter(mut u, x, y + 34.0, w, view)
+        let link = mark.show(mut u, m.pages[i], pk, x, y + 34.0 - slide, max(top, y + 34.0), min(bottom, y + 34.0 + view))
+        if link != "" { ui.order(mut u, "link", link, 0) }
+        if slide > 1.0 { ui.fade(x, y + 34.0, w, 36.0, u.t.frame, ui.alpha(u.t.frame, 0.0), true) }
+        ui.leave(mut u)
+        return
+    }
+    if s.about == "" { return }
+    if ui.press(mut u, k + 4, x, y + 2.0, wide + 30.0, 28.0) { m.reply.steps[i].open = not s.open }
+    let here = ui.over(u, k + 4, x, y + 2.0, wide + 30.0, 28.0)
+    let turn = ui.ease_from(mut u, k + 5, 0.0, ui.flag(s.open), 20.0)
+    let lit = ui.ease_from(mut u, k + 6, 0.0, ui.flag(here), 20.0)
+    ui.icon_turned("right", x + wide + 14.0, middle, 16.0, ui.mix(u.t.faint, u.t.ink, lit), turn * 90.0)
+    if s.open {
+        let link = mark.show(mut u, m.pages[i], pk, x, y + 34.0, top, bottom)
+        if link != "" { ui.order(mut u, "link", link, 0) }
+    }
+}
+
+// ---- Le richieste
+
+// Una richiesta di permesso, delle domande o un piano. Ritorna quanto spazio ha preso.
+fn show_ask(u: mut ui.Ui, m: mut chat.Message, n: i64, k: i64, x: f64, y: f64, w: f64, top: f64, bottom: f64) -> f64 {
+    let a = copy(m.reply.asks[n])
+    let h = ask_high(m, a)
+    let born = ui.ease_from(mut u, k, 0.0, 1.0, 16.0)
+    ui.dim(born)
+    let rise = (1.0 - born) * 10.0
+    ui.rect(x, y + rise, w, h, 18.0, u.t.raised)
+    if a.kind == 2 {
+        questions(mut u, mut m, n, a, k, x, y + rise, w, h)
+    } else {
+        permission(mut u, m, a, n, k, x, y + rise, w, h, top, bottom)
+    }
+    ui.undim()
+    return h
+}
+
+fn permission(u: mut ui.Ui, m: chat.Message, a: agent.Ask, n: i64, k: i64, x: f64, y: f64, w: f64, h: f64, top: f64, bottom: f64) {
+    var line = y + 26.0
+    if a.kind == 3 {
+        let link = mark.show(mut u, m.plan, k + 1000, x + 20.0, y + 20.0, top, bottom)
+        if link != "" { ui.order(mut u, "link", link, 0) }
+    } else {
+        var look = tools.icon_of(a.tool, "")
+        if a.kind == 4 { look = "screen" }
+        ui.icon(look, x + 26.0, line, 18.0, u.t.ink)
+        var left = x + 48.0
+        if a.about != "" and a.about != a.body {
+            ui.line_of(a.about, left, line, w - 68.0, 1, 13.0, u.t.ink, u.t.raised)
+            line += 22.0
+        }
+        let rows = split(trim(a.body), "\n")
+        // Un comando si legge come codice, una spiegazione no.
+        var style = 3
+        if a.kind == 4 { style = 0 }
+        ui.clip(left, y, w - 64.0, h)
+        for i in 0..min(8, len(rows)) {
+            ui.write(rows[i], left, line, style, 12.5, u.t.soft)
+            line += 19.0
+        }
+        ui.unclip()
+        if a.more != "" { ui.line_of(a.more, x + 20.0, y + h - 27.0, w - 180.0, 0, 12.0, u.t.warn, u.t.raised) }
+    }
+    // No, sì per sempre, sì.
+    let foot = y + h - 28.0
+    let grey = ui.cover(u.t.raised, ui.alpha(u.t.ink, 0.10))
+    if ui.round_button(mut u, k + 1, "check", x + w - 30.0, foot, 17.0, u.t.ink, u.t.raised) { ui.order(mut u, "yes", "", n) }
+    var next = x + w - 74.0
+    if a.rules != "" and a.kind == 1 {
+        if ui.round_button(mut u, k + 2, "check-all", next, foot, 17.0, grey, u.t.ink) { ui.order(mut u, "always", "", n) }
+        next -= 44.0
+    }
+    if ui.round_button(mut u, k + 3, "close", next, foot, 17.0, grey, u.t.bad) { ui.order(mut u, "no", "", n) }
+}
+
+fn questions(u: mut ui.Ui, m: mut chat.Message, n: i64, a: agent.Ask, k: i64, x: f64, y: f64, w: f64, h: f64) {
+    var at = y + 14.0
+    // Una domanda sola con una scelta sola si chiude con un tocco.
+    let quick = len(a.questions) == 1 and not a.questions[0].many
+    var ready = true
+    for i in 0..len(a.questions) {
+        let q = copy(a.questions[i])
+        ui.line_of(q.text, x + 20.0, at + 14.0, w - 40.0, 1, 14.0, u.t.ink, u.t.raised)
+        at += 34.0
+        var some = false
+        for j in 0..len(q.names) {
+            let key = k + 100 + i * 20 + j
+            let on = q.picked[j]
+            if on { some = true }
+            if ui.press(mut u, key, x + 10.0, at, w - 20.0, 42.0) {
+                if not q.many {
+                    for z in 0..len(q.names) { m.reply.asks[n].questions[i].picked[z] = false }
+                }
+                m.reply.asks[n].questions[i].picked[j] = not on
+                if quick { ui.order(mut u, "yes", "", n) }
+            }
+            let here = ui.over(u, key, x + 10.0, at, w - 20.0, 42.0)
+            if on { ui.rect(x + 10.0, at, w - 20.0, 42.0, 12.0, u.t.press) }
+            ui.glow(mut u, key, x + 10.0, at, w - 20.0, 42.0, 12.0, here and not on)
+            let t = ui.ease_from(mut u, key + 400000, ui.flag(on), ui.flag(on), 22.0)
+            ui.dot(x + 30.0, at + 21.0, 8.0, ui.mix(ui.cover(u.t.raised, ui.alpha(u.t.ink, 0.16)), u.t.ink, t))
+            if t > 0.05 { ui.icon("check", x + 30.0, at + 21.0, 12.0, ui.alpha(u.t.raised, t)) }
+            if q.notes[j] == "" {
+                ui.line_of(q.names[j], x + 50.0, at + 21.0, w - 76.0, 0, 13.5, u.t.ink, u.t.raised)
+            } else {
+                ui.line_of(q.names[j], x + 50.0, at + 13.0, w - 76.0, 0, 13.5, u.t.ink, u.t.raised)
+                ui.line_of(q.notes[j], x + 50.0, at + 30.0, w - 76.0, 0, 12.0, u.t.faint, u.t.raised)
+            }
+            at += 46.0
+        }
+        if not some { ready = false }
+        at += 8.0
+    }
+    let foot = y + h - 26.0
+    let grey = ui.cover(u.t.raised, ui.alpha(u.t.ink, 0.10))
+    if not quick {
+        var back = grey
+        var front = u.t.faint
+        if ready {
+            back = u.t.ink
+            front = u.t.raised
+        }
+        if ui.round_button(mut u, k + 1, "check", x + w - 30.0, foot, 17.0, back, front) and ready { ui.order(mut u, "yes", "", n) }
+        if ui.round_button(mut u, k + 3, "close", x + w - 74.0, foot, 17.0, grey, u.t.bad) { ui.order(mut u, "no", "", n) }
+    } else if ui.round_button(mut u, k + 3, "close", x + w - 30.0, foot, 17.0, grey, u.t.bad) {
+        ui.order(mut u, "no", "", n)
+    }
+}
+
+// ---- I messaggi
+
+fn show_mine(u: mut ui.Ui, m: mut chat.Message, k: i64, x: f64, y: f64, w: f64, top: f64, bottom: f64) {
+    if folded(m) {
+        // Un agente che passa la parola all'altro.
+        let wide = 58.0
+        let left = x + w - wide
+        if ui.press(mut u, k, left, y, wide, 28.0) { m.open = true }
+        let here = ui.over(u, k, left, y, wide, 28.0)
+        ui.rect(left, y, wide, 28.0, 14.0, u.t.raised)
+        ui.glow(mut u, k, left, y, wide, 28.0, 14.0, here)
+        ui.icon(m.from, left + 19.0, y + 14.0, 15.0, u.t.ink)
+        ui.icon("forward", left + 40.0, y + 14.0, 14.0, u.t.faint)
+        return
+    }
+    var at = y
+    if len(m.pins) > 0 {
+        show_pins(u, m.pins, x, at, w, true)
+        at += pins_high(m.pins) + 8.0
+    }
+    var own = 0.0
+    if m.from != "" { own = 26.0 }
+    let wide = min(w, m.page.used + 32.0 + own)
+    let left = x + w - wide
+    let h = m.page.high + 20.0
+    var r = 20.0
+    if h < 50.0 { r = h / 2.0 }
+    ui.rect(left, at, wide, h, r, u.t.raised)
+    if own > 0.0 {
+        ui.icon(m.from, left + 22.0, at + 21.0, 16.0, u.t.ink)
+        if len(m.reply.body) > 300 and ui.press(mut u, k, left + 8.0, at + 7.0, 28.0, 28.0) { m.open = false }
+    }
+    let link = mark.show(mut u, m.page, k + 10000, left + 16.0 + own, at + 10.0, top, bottom)
+    if link != "" { ui.order(mut u, "link", link, 0) }
+}
+
+fn show_reply(u: mut ui.Ui, m: mut chat.Message, logo: str, k: i64, x: f64, y: f64, w: f64, top: f64, bottom: f64, last: bool, asked: bool, now: i64) {
+    var at = y
+    let many = len(m.reply.steps)
+    let single = plain(m)
+    if logo != "" and x > 30.0 { ui.icon(logo, x - 24.0, y + 16.0, 17.0, u.t.faint) }
+    if single {
+        show_command(u, m, x, at + 16.0, w)
+        at += 32.0
+    } else if timed(m) {
+        let middle = at + 16.0
+        var state = 1
+        if m.reply.failed != "" { state = 2 }
+        let wide = ui.loader(mut u, k + 900, x, middle, state, m.took)
+        if many > 0 {
+            if ui.press(mut u, k + 902, x, at, wide + 30.0, 32.0) { m.open = not m.open }
+            let here = ui.over(u, k + 902, x, at, wide + 30.0, 32.0)
+            let turn = ui.ease_from(mut u, k + 903, 0.0, ui.flag(m.open), 20.0)
+            let lit = ui.ease_from(mut u, k + 904, 0.0, ui.flag(here), 20.0)
+            ui.icon_turned("right", x + wide + 14.0, middle, 16.0, ui.mix(u.t.faint, u.t.ink, lit), turn * 90.0)
+        }
+        at += 32.0
+    }
+    if (m.open or m.took == -1) and not single {
+        at += show_steps(mut u, mut m, k, x, at, w, top, bottom, now)
+        if many > 0 { at += 8.0 }
+    }
+    if waiting(m) {
+        // Da quando non si vede più niente di nuovo.
+        var since = m.began
+        if many > 0 { since = m.reply.steps[many - 1].began + m.reply.steps[many - 1].took }
+        let wide = ui.loader(mut u, k + 906, x, at + 16.0, 0, now - since)
+        if m.reply.note == "compact" {
+            ui.icon("compress", x + wide + 16.0, at + 16.0, 16.0, u.t.faint)
+        } else if m.reply.note != "" {
+            ui.icon("replay", x + wide + 16.0, at + 16.0, 15.0, u.t.warn)
+            ui.write(m.reply.note, x + wide + 30.0, at + 16.0, 0, 12.0, u.t.warn)
+        }
+        at += 34.0
+    }
+    if m.reply.body != "" {
+        let link = mark.show(mut u, m.page, k + 10000, x, at, top, bottom)
+        if link != "" { ui.order(mut u, "link", link, 0) }
+        at += m.page.high + 4.0
+    }
+    for n in 0..len(m.reply.asks) { at += show_ask(mut u, mut m, n, k + 20000 + n * 5000, x, at, w, top, bottom) + 10.0 }
+    if remedy(m) != "" {
+        // Il servizio non c'è: il comando per installarlo, da mandare nel terminale.
+        let line = remedy(m)
+        ui.rect(x, at, w, 44.0, 14.0, u.t.raised)
+        ui.icon("terminal", x + 24.0, at + 22.0, 17.0, u.t.soft)
+        ui.line_of(line, x + 46.0, at + 22.0, w - 100.0, 3, 12.5, u.t.ink, u.t.raised)
+        if ui.round_button(mut u, k + 905, "download", x + w - 24.0, at + 22.0, 14.0, u.t.ink, u.t.raised) { ui.order(mut u, "install", line, m.who) }
+        at += 52.0
+    } else if m.reply.failed != "" {
+        let link = mark.show(mut u, m.wrong, k + 14000, x, at, top, bottom)
+        if link != "" { ui.order(mut u, "link", link, 0) }
+        at += m.wrong.high + 6.0
+        if needs_login(m) {
+            if ui.round_button(mut u, k + 905, "key", x + 17.0, at + 20.0, 17.0, u.t.ink, u.t.frame) { ui.order(mut u, "login", "", m.who) }
+            at += 44.0
+        }
+    }
+    if m.took < 0 { return }
+    let files = touched(m)
+    if len(files) > 0 { at += 6.0 }
+    for i in 0..len(files) {
+        let f = files[i]
+        // Una pagina si può aprire subito nel browser dello studio.
+        let page = ends_with(f.path, ".html") or ends_with(f.path, ".htm")
+        var edge = x + w - 16.0
+        if page { edge -= 30.0 }
+        let press_w = edge - x
+        if ui.press(mut u, k + 700 + i, x, at, press_w, 38.0) { ui.order(mut u, "review", f.path, 0) }
+        let here = ui.over(u, k + 700 + i, x, at, press_w, 38.0)
+        ui.rect(x, at, w, 38.0, 12.0, ui.alpha(u.t.ink, 0.045))
+        ui.glow(mut u, k + 700 + i, x, at, w, 38.0, 12.0, here)
+        ui.icon(syntax.icon_of(f.path), x + 21.0, at + 19.0, 16.0, u.t.leaf)
+        ui.line_of(f.about, x + 38.0, at + 19.0, press_w - 134.0, 0, 13.0, u.t.ink, ui.cover(u.t.frame, ui.alpha(u.t.ink, 0.045)))
+        let wide = ui.text_width("+" + to_str(f.plus) + "−" + to_str(f.minus), 0, 12.5) + 6.0
+        let _ = counts(u, f.plus, f.minus, edge - wide, at + 19.0, 12.5)
+        if page {
+            if ui.button_sized(mut u, k + 800 + i, "globe", x + w - 23.0, at + 19.0, 28.0, 17.0, u.t.soft) { ui.order(mut u, "page", f.path, 0) }
+        }
+        at += 42.0
+    }
+    if len(files) > 0 { at += 2.0 }
+    let shown = ui.over(u, k + 910, x - 8.0, y, w + 16.0, at - y + 32.0) or last
+    let lit = ui.ease_from(mut u, k + 911, 0.0, ui.flag(shown), 18.0)
+    if lit > 0.02 {
+        ui.dim(lit)
+        if m.reply.body != "" {
+            if ui.button_sized(mut u, k + 912, "copy", x + 9.0, at + 15.0, 28.0, 16.0, u.t.faint) { ui.set_clipboard(m.reply.body) }
+        }
+        if last and asked {
+            var left = x + 39.0
+            if m.reply.body == "" { left = x + 9.0 }
+            if ui.button_sized(mut u, k + 913, "replay", left, at + 15.0, 28.0, 16.0, u.t.faint) { ui.order(mut u, "again", "", 0) }
+        }
+        ui.undim()
+    }
+}
+
+fn show_command(u: ui.Ui, m: chat.Message, x: f64, middle: f64, w: f64) {
+    let s = m.reply.steps[0]
+    if m.took == -1 {
+        ui.busy(u, x + 11.0, middle)
+    } else if s.state == 2 {
+        ui.icon("error", x + 11.0, middle, 17.0, u.t.bad)
+    } else {
+        ui.icon("done", x + 11.0, middle, 17.0, u.t.faint)
+    }
+    ui.line_of(s.about, x + 32.0, middle, w - 32.0, 3, 12.0, u.t.soft, u.t.frame)
+}
+
+// Quante cose sono aperte in una risposta.
+fn unfolded(m: chat.Message) -> i64 {
+    var n = 0
+    if m.open { n = 1 }
+    for s in m.reply.steps {
+        if s.open { n += 1 }
+    }
+    return n
+}
+
+// La conversazione aperta, sopra la casella.
+fn show(u: mut ui.Ui, c: chat.Chats, t: mut chat.Talk, seed: i64, x: f64, y: f64, w: f64, h: f64, now: i64) {
+    let cw = min(column(), w - 72.0)
+    let left = x + (w - cw) / 2.0
+    // In una colonna stretta le risposte rientrano, così il logo accanto resta in riga con la
+    // casella invece di finire sul bordo.
+    let inset = max(0.0, min(17.0, 53.0 - (left - x)))
+    var total = 24.0
+    for i in 0..len(t.messages) {
+        var room = cw
+        if t.messages[i].who >= 0 { room = cw - inset }
+        lay(mut t.messages[i], room)
+        total += high(t.messages[i]) + 26.0
+    }
+    // Chi sta leggendo in fondo resta in fondo mentre il testo cresce.
+    if t.follow {
+        t.roll.to = max(0.0, total - h)
+        if abs(t.roll.to - t.roll.at) > h { t.roll.at = t.roll.to }
+    }
+    let wheel = u.wheel
+    let k = ui.id(40, seed)
+    ui.roll(mut u, mut t.roll, k, x, y, w, h, total)
+    if wheel > 0.0 and total > h { t.follow = false }
+    if t.roll.to >= total - h - 2.0 { t.follow = true }
+    if u.active == k + 2 { t.follow = t.roll.to >= total - h - 2.0 }
+    ui.enter(mut u, x, y, w, h)
+    var at = y + 24.0 - t.roll.at
+    for i in 0..len(t.messages) {
+        let size = high(t.messages[i])
+        if at + size > y - 60.0 and at < y + h + 60.0 {
+            let n = ui.id(100 + (i * 7 + seed * 131) % 800, 0)
+            if t.messages[i].who < 0 {
+                show_mine(mut u, mut t.messages[i], n, left, at, cw, y, y + h)
+            } else {
+                var logo = "terminal"
+                if t.messages[i].who < 3 { logo = c.services[t.messages[i].who].logo + "" }
+                let before = len(u.orders)
+                let was = unfolded(t.messages[i])
+                show_reply(mut u, mut t.messages[i], logo, n, left + inset, at, cw - inset, y, y + h, i + 1 == len(t.messages), i > 0, now)
+                // Una risposta deve dire anche a quale messaggio va.
+                for j in before..len(u.orders) {
+                    let what = u.orders[j].name
+                    if what == "yes" or what == "always" or what == "no" { u.orders[j].n += i * 100 }
+                }
+                // Ciò che si apre cresce verso il basso, senza scappare da sotto il puntatore.
+                if unfolded(t.messages[i]) != was { t.follow = false }
+            }
+        }
+        at += size + 26.0
+    }
+    if t.roll.at > 1.0 { ui.fade(x, y, w, 28.0, u.t.frame, ui.alpha(u.t.frame, 0.0), true) }
+    ui.fade(x, y + h - 28.0, w, 28.0, ui.alpha(u.t.frame, 0.0), u.t.frame, true)
+    ui.leave(mut u)
+    ui.bar(mut u, mut t.roll, k + 2, x, y, w, h, total)
+    // Chi è risalito torna in fondo con un tocco.
+    let far = total - h - t.roll.to > 80.0
+    let lit = ui.ease_from(mut u, k + 20, 0.0, ui.flag(far), 18.0)
+    if lit < 0.02 { return }
+    let r = 17.0
+    let cx = x + w / 2.0
+    let cy = y + h - 25.0 + (1.0 - lit) * 8.0
+    ui.raise(mut u, cx - r, cy - r, r * 2.0, r * 2.0)
+    ui.dim(lit)
+    ui.shadow(cx - r, cy - r + 3.0, r * 2.0, r * 2.0, r, 18.0, ui.alpha(0, 0.32))
+    if ui.round_button(mut u, k + 21, "down", cx, cy, r, u.t.float, u.t.soft) { t.follow = true }
+    ui.undim()
+    ui.lower(mut u)
+}

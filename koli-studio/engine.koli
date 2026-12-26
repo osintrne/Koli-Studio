@@ -1,0 +1,308 @@
+// I motori: accendere un agente, dargli qualcosa da fare, leggere ciò che racconta e
+// fermarlo, senza doversi chiedere quale sia. E il compilatore koli, che risponde uguale.
+use env
+use json
+use text
+use time
+use "agent.koli"
+use "claude.koli"
+use "codex.koli"
+use "agy.koli"
+use "ui.koli"
+
+// I tre servizi, sempre in quest'ordine.
+fn services() -> [agent.Service] {
+    return [
+        look("Claude Code", "claude", "claude", claude.models()),
+        look("Codex", "codex", "codex", codex.models()),
+        look("Antigravity", "agy", "antigravity", agy.models()),
+    ]
+}
+
+fn look(name: str, command: str, logo: str, models: own [agent.Model]) -> agent.Service {
+    return agent.Service(
+        name: name, command: command, logo: logo, path: (ui.find_program(command) else ""), models: models,
+        commands: [], abouts: [], used: -1.0, renews: 0
+    )
+}
+
+// Ciò che serve per accendere un agente, oltre a chi è.
+struct Setup {
+    cwd: str,
+    mode: str,
+    // Gli strumenti di Claude Code spenti, separati da virgole.
+    off: str,
+    // La porta dello studio (0 se è chiusa), la sua parola segreta e il nome di chi chiama.
+    port: i64,
+    token: str,
+    from: str,
+    // Il file con cui Claude Code trova lo studio.
+    post: str,
+    // Ciò che l'agente deve sapere dello studio.
+    guide: str,
+}
+
+fn start(a: agent.Service, seat: agent.Seat, s: Setup, prompt: str, pins: [str]) -> agent.Run! {
+    if a.path == "" { fail(a.name + "?") }
+    var r = agent.idle()
+    if a.command == "claude" {
+        r = try claude.open(a, seat, s.cwd, s.mode, s.off, s.post, s.guide)
+    } else if a.command == "codex" {
+        r = try codex.open(a, seat, s.cwd, s.mode, s.port, s.token, s.from, s.guide)
+    } else if len(a.abouts) == 1 and a.abouts[0] == "old" {
+        r = try agy.once(a, seat, s.cwd, s.mode, prompt)
+        return r
+    } else {
+        r = try agy.open(a, seat, s.cwd, s.mode, s.port, s.token, s.from)
+        // La guida, che gli altri hanno a parte, qui apre il primo messaggio.
+        if seat.session == "" and s.guide != "" {
+            send(mut r, "<system-reminder>\n" + s.guide + "\n</system-reminder>\n\n" + prompt, pins)
+            return r
+        }
+    }
+    send(mut r, prompt, pins)
+    return r
+}
+
+fn send(r: mut agent.Run, prompt: str, pins: [str]) {
+    r.busy = true
+    r.halted = 0
+    r.began = time.now_ms()
+    if r.kind == "claude" {
+        claude.send(mut r, prompt, pins)
+    } else if r.kind == "codex" {
+        codex.send(mut r, prompt, pins)
+    } else {
+        agy.send(mut r, prompt, pins)
+    }
+}
+
+// Adatta un processo acceso alle scelte di adesso; false se bisogna riaccenderlo.
+fn tune(r: mut agent.Run, seat: agent.Seat, mode: str, off: str) -> bool {
+    if r.job < 0 { return false }
+    if r.kind == "claude" { return claude.tune(mut r, seat, mode, off) }
+    if r.kind == "codex" { return codex.tune(mut r, seat, mode) }
+    return agy.tune(mut r, seat, mode)
+}
+
+fn answer(r: agent.Run, a: agent.Ask, how: i64, said: str) {
+    if r.kind == "claude" {
+        claude.answer(r, a, how, said)
+    } else if r.kind == "codex" {
+        codex.answer(r, a, how, said)
+    } else {
+        agy.answer(r, a, how)
+    }
+}
+
+// Chiede di fermarsi con le buone; se non basta, dopo un poco si chiude il processo.
+fn halt(r: mut agent.Run) {
+    if r.job < 0 { return }
+    if r.halted > 0 or not r.ready {
+        agent.job_stop(r.job)
+        return
+    }
+    r.halted = time.now_ms()
+    if r.kind == "claude" {
+        claude.halt(mut r)
+    } else if r.kind == "codex" {
+        codex.halt(mut r)
+    } else if r.kind == "acp" {
+        agy.halt(r)
+    } else {
+        agent.job_stop(r.job)
+    }
+}
+
+fn close(r: mut agent.Run) {
+    if r.job >= 0 { agent.job_stop(r.job) }
+    r.job = -1
+    r.busy = false
+}
+
+// Legge ciò che è arrivato. Ritorna 0 se non c'è niente di nuovo, 1 se qualcosa è cambiato,
+// 2 se il turno è finito.
+fn read(r: mut agent.Run, m: mut agent.Reply, a: mut agent.Service) -> i64 {
+    if r.job < 0 { return 0 }
+    let was = r.busy
+    if r.halted > 0 and time.now_ms() - r.halted > 6000 { agent.job_stop(r.job) }
+    // Chi non saluta entro un minuto e mezzo è rimasto appeso, o non è il programma giusto.
+    if was and not r.ready and r.halted == 0 and r.kind != "acp" and time.now_ms() - r.began > 90000 {
+        r.errors = r.errors + "\nNon risponde: chiuso dopo un minuto e mezzo."
+        r.began = time.now_ms()
+        agent.job_stop(r.job)
+    }
+    // Il codice prima dei dati: quando c'è, i dati sono arrivati tutti.
+    let code = agent.job_code(r.job)
+    let fresh = agent.job_read(r.job)
+    let wrong = agent.job_errors(r.job)
+    if r.kind != "acp" { r.errors = tail(r.errors + wrong, 4000) }
+    var changed = false
+    if fresh != "" {
+        r.rest = r.rest + fresh
+        var from = 0
+        while true {
+            var end = from
+            while end < len(r.rest) and r.rest[end] != '\n' { end += 1 }
+            if end >= len(r.rest) { break }
+            let row = trim(slice(r.rest, from, end))
+            from = end + 1
+            if len(row) > 0 {
+                line(mut r, mut m, mut a, row)
+                changed = true
+            }
+        }
+        r.rest = slice(r.rest, from, len(r.rest))
+    }
+    let done = code else {
+        if was and not r.busy { return 2 }
+        if changed { return 1 }
+        return 0
+    }
+    // Il processo è finito.
+    if len(trim(r.rest)) > 0 {
+        let last = trim(r.rest)
+        r.rest = ""
+        line(mut r, mut m, mut a, last)
+    }
+    let kind = r.kind
+    r.job = -1
+    if kind == "check" or kind == "build" {
+        close_koli(r, mut m, done)
+        r.busy = false
+        return 2
+    }
+    if kind == "acp" and not r.ready and r.halted == 0 {
+        // Una versione che non conosce `acp`: da qui in poi si usa l'altro modo.
+        a.commands = []
+        a.abouts = ["old"]
+        r.busy = false
+        return 3
+    }
+    if not r.busy { return 1 }
+    if r.halted == 0 and not r.ready and outdated(r.errors) { m.failed = "update" }
+    if r.halted == 0 and m.failed == "" and (done != 0 or trim(m.body) == "") { m.failed = last_words(r.errors, done) }
+    agent.close_steps(mut m, m.failed == "" and r.halted == 0)
+    r.live.done = true
+    r.busy = false
+    r.halted = 0
+    return 2
+}
+
+// Un programma troppo vecchio non conosce ciò che gli si chiede, e lo dice appena parte.
+fn outdated(errors: str) -> bool {
+    let low = text.lower(errors)
+    for part in ["unknown option", "unrecognized option", "unrecognized subcommand", "unexpected argument"] {
+        if text.contains(low, part) { return true }
+    }
+    return false
+}
+
+fn tail(s: str, most: i64) -> str {
+    if len(s) <= most { return s }
+    return slice(s, len(s) - most, len(s))
+}
+
+// Le ultime parole di un programma fallito.
+fn last_words(errors: str, code: i64) -> str {
+    let body = trim(errors)
+    if body == "" { return "uscito con codice " + to_str(code) }
+    let rows = split(body, "\n")
+    var from = max(0, len(rows) - 4)
+    var out = trim(rows[from])
+    from += 1
+    while from < len(rows) {
+        out = out + "\n" + trim(rows[from])
+        from += 1
+    }
+    return out
+}
+
+fn line(r: mut agent.Run, m: mut agent.Reply, a: mut agent.Service, row: str) {
+    let d = json.parse(row) else {
+        // Non è JSON: un avviso del programma.
+        if r.kind != "acp" { r.errors = tail(r.errors + row + "\n", 4000) }
+        return
+    }
+    if json.kind(d, json.root(d)) != "object" { return }
+    if r.kind == "check" {
+        from_check(mut m, d)
+    } else if r.kind == "claude" {
+        claude.line(mut r, mut m, mut a, d)
+    } else if r.kind == "codex" {
+        codex.line(mut r, mut m, mut a, d)
+    } else {
+        agy.line(mut r, mut m, mut a, d)
+    }
+}
+
+// ---- koli
+
+fn compiler() -> str {
+    let found = ui.find_program("koli") else ""
+    if found != "" { return found }
+    // Accanto al programma, per chi non lo ha installato.
+    let here = ui.program_folder()
+    for name in ["/koli.exe", "/koli"] {
+        if ui.file_size(here + name) > 1000000 { return here + name }
+    }
+    return ""
+}
+
+fn koli_run(kind: str, args: [str], cwd: str) -> agent.Run! {
+    var r = agent.idle()
+    r.job = try agent.job_start(compiler(), args, cwd, "")
+    r.kind = kind
+    r.cwd = cwd
+    r.busy = true
+    r.ready = true
+    return r
+}
+
+fn check(files: [str], lib: bool, cwd: str) -> agent.Run! {
+    var args = ["check", "--json"]
+    if lib { push(mut args, "--lib") }
+    for f in files { push(mut args, f) }
+    return koli_run("check", args, cwd)
+}
+
+fn build(file: str, out: str, cwd: str) -> agent.Run! {
+    return koli_run("build", ["build", file, "-o", out], cwd)
+}
+
+fn from_check(m: mut agent.Reply, d: json.Doc) {
+    let top = json.root(d)
+    var file = agent.word(d, top, "file")
+    if file == "" and len(m.steps) > 0 { file = m.steps[0].key }
+    let row = agent.child(d, top, "line")
+    if row < 0 { return }
+    let where = file + ":" + json.write(d, row)
+    m.body = m.body + "- [" + where + "](open:" + where + ") " + agent.word(d, top, "msg") + "\n"
+    let help = agent.word(d, top, "help")
+    if help != "" { m.body = m.body + "  " + help + "\n" }
+}
+
+fn close_koli(r: agent.Run, m: mut agent.Reply, code: i64) {
+    let last = len(m.steps) - 1
+    if last >= 0 {
+        m.steps[last].state = 1
+        if code != 0 { m.steps[last].state = 2 }
+    }
+    if r.kind == "check" {
+        if code == 0 and m.body == "" { m.body = "Nessun errore." }
+        if code != 0 and m.body == "" { m.failed = last_words(r.errors, code) }
+        return
+    }
+    if code == 0 {
+        let out = m.steps[0].key
+        m.body = "`" + out + "` " + weight(ui.file_size(r.cwd + "/" + out))
+    } else {
+        m.body = "```\n" + trim(r.errors) + "\n```"
+    }
+}
+
+fn weight(bytes: i64) -> str {
+    if bytes < 1048576 { return to_str((bytes + 512) / 1024) + " KB" }
+    let tenths = (bytes * 10 + 524288) / 1048576
+    return to_str(tenths / 10) + "." + to_str(tenths % 10) + " MB"
+}

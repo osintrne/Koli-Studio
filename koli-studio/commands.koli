@@ -1,0 +1,247 @@
+// I comandi che cominciano con "/". Ci sono tutti quelli di Claude Code: quelli che
+// funzionano senza la sua interfaccia si mandano così come sono, quelli che lo studio sa fare
+// da sé li fa lui, e gli altri si aprono nel Claude Code vero, in un terminale qui a destra.
+use "agent.koli"
+
+struct Command {
+    name: str,
+    // Cosa ci si può scrivere dopo, e se senza non si può mandare.
+    hint: str,
+    needs: bool,
+    // "s" si manda all'agente, "n" lo fa lo studio, "t" si apre nel terminale.
+    way: str,
+    icon: str,
+    about: str,
+}
+
+// Una riga per comando: nome|cosa scrivere dopo|modo|icona|cosa fa. Il punto esclamativo
+// davanti a ciò che va scritto dice che è obbligatorio.
+fn claude_rows() -> [str] {
+    return [
+        "clear|nome|n|clear|Ricomincia da una conversazione vuota",
+        "model|modello|n|swap|Cambia modello",
+        "effort|livello|n|effort|Quanto si impegna",
+        "plan|cosa fare|n|plan|Prepara un piano prima di scrivere",
+        "permissions||n|hand|Cosa può fare senza chiedere",
+        "resume|sessione|n|history|Riprende una conversazione",
+        "diff||n|review|Le modifiche fatte finora",
+        "copy|N|n|copy|Copia l'ultima risposta",
+        "export|file|n|download|Salva la conversazione in un file",
+        "theme||n|palette|Tema chiaro o scuro",
+        "cd|cartella|n|folder|Lavora in un'altra cartella",
+        "branch|nome|n|worktree|Prova un'altra strada da qui",
+        "fork|!cosa fare|n|worktree|Una copia della conversazione che lavora da sola",
+        "exit||n|logout|Chiude la conversazione",
+        "help||n|ask|Tutti i comandi",
+        "compact|cosa tenere|s|compress|Riassume la conversazione e libera spazio",
+        "context|all|s|chart|Quanto contesto è occupato",
+        "usage||s|money|Costi, limiti del piano e statistiche",
+        "cost||s|money|Quanto è costata la sessione",
+        "init||s|rocket|Scrive il CLAUDE.md del progetto",
+        "code-review|low…max --fix|s|findings|Cerca errori nelle modifiche",
+        "review|low…max --fix|s|findings|Cerca errori nelle modifiche",
+        "security-review||s|shield|Cerca falle di sicurezza nelle modifiche",
+        "simplify|cosa|s|broom|Semplifica il codice cambiato",
+        "verify||s|test|Prova davvero che la modifica funzioni",
+        "run||s|play|Avvia l'app del progetto e la usa",
+        "run-skill-generator||s|skill|Insegna a /run come si avvia il progetto",
+        "debug|problema|s|bug|Legge i log della sessione e trova il guasto",
+        "batch|!cosa fare|s|layers|Grandi modifiche in parallelo",
+        "goal|condizione|s|target|Lavora finché l'obiettivo è raggiunto",
+        "loop|ogni quanto, cosa|s|replay|Ripete un compito finché resta aperto",
+        "deep-research|!domanda|s|web-search|Ricerca sul web con fonti verificate",
+        "agents||s|agent|Crea e gestisce i sub-agent",
+        "list-agents||s|groups|Elenca agenti e sessioni a cui può scrivere",
+        "subtask|!compito|s|agent|Affida un compito a un sub-agent",
+        "ship|livello|s|rocket|Commit, push e pull request",
+        "ship:review|low…max --fix|s|findings|Cerca errori nelle modifiche",
+        "steward|pr|s|merge|Segue la pull request finché passa",
+        "autofix-pr|cosa fare|s|cloud|Corregge la pull request dal cloud",
+        "ultrareview|pr o ramo|s|cloud|Revisione profonda nel cloud",
+        "schedule|cosa e quando|s|schedule|Lavori programmati nel cloud",
+        "design|!cosa disegnare|s|pencil-ruler|Disegna schermate su una tela",
+        "design-sync|nome|s|pencil-ruler|Pubblica il design system del progetto",
+        "slides|!tema|s|slides|Fa una presentazione",
+        "motion|!tema|s|movie|Fa un'animazione",
+        "whiteboard|!tema|s|edit-doc|Fa una lavagna",
+        "dataviz|!cosa|s|chart|Grafici fatti bene",
+        "artifact-capabilities||s|browser|Cosa può fare una pagina pubblicata",
+        "artifact-diagramming||s|workflow|Guida ai diagrammi nelle pagine",
+        "claude-api|argomento|s|lsp|Guida all'API di Claude",
+        "claude-in-chrome|compito|s|browser|Usa il tuo Chrome",
+        "claude-approvals|cosa|s|shield|Regole di approvazione",
+        "workflow-authoring||s|workflow|Guida ai workflow",
+        "plugin-authoring||s|layers|Guida per scrivere una mod",
+        "eval-builder|!domanda|s|test|Misura le revisioni sui tuoi vecchi bug",
+        "update-config|!cosa cambiare|s|settings|Cambia le impostazioni a parole",
+        "fewer-permission-prompts||s|check|Meno richieste di permesso",
+        "doctor||s|doctor|Controlla l'installazione",
+        "config|chiave=valore|s|settings|Cambia un'impostazione",
+        "output-style|stile|s|text|Come scrive le risposte",
+        "fast|on o off|s|bolt|Modalità veloce",
+        "autocompact|auto o token|s|compress|Quando riassumere da solo",
+        "color|colore|s|palette|Colore della sessione",
+        "rename|nome|s|edit|Dà un nome alla conversazione",
+        "recap||s|text|Riassunto in una riga",
+        "insights||s|chart|Come usi Claude Code",
+        "team-onboarding||s|groups|Guida per i nuovi del team",
+        "mcp|reconnect, enable, disable|s|plug|Server MCP",
+        "reload-plugins||s|reload|Ricarica i plugin",
+        "reload-skills||s|reload|Ricarica le skill",
+        "auto-mode-setup||s|auto|Prepara la modalità auto",
+        "skill-doctor||s|doctor|Quanto pesano le skill",
+        "heapdump||s|memory|Fotografia della memoria",
+        "btw|!domanda|t|ask|Una domanda a margine",
+        "rewind||t|undo|Torna a un punto precedente",
+        "tasks||t|list|Lavori in background",
+        "workflows||t|workflow|Workflow in corso",
+        "background|cosa fare|t|pause|Continua in background",
+        "stop||t|stop-circle|Ferma la sessione in background",
+        "memory||t|memory|File CLAUDE.md e memoria",
+        "skills||t|skill|Elenco delle skill",
+        "plugin|install, list…|t|layers|Plugin",
+        "hooks||t|hook|Hook configurati",
+        "add-dir|!cartella|t|folder-new|Aggiunge una cartella",
+        "advisor|modello|t|brain|Un secondo modello che consiglia",
+        "login||t|key|Accedi al tuo account",
+        "logout||t|logout|Esci dall'account",
+        "status||t|info|Versione, modello e account",
+        "stats||t|chart|Statistiche",
+        "statusline|cosa mostrare|t|text|Riga di stato",
+        "keybindings||t|keyboard|Scorciatoie",
+        "sandbox||t|shield|Esecuzione isolata",
+        "ide||t|lsp|Collegamento all'editor",
+        "chrome||t|browser|Claude in Chrome",
+        "artifacts||t|browser|Le tue pagine pubblicate",
+        "notifications||t|bell|Notifiche della sessione",
+        "changelog||t|history|Novità delle versioni",
+        "powerup||t|star|Lezioni interattive",
+        "feedback|testo|t|forum|Manda un parere",
+        "bug|testo|t|bug|Segnala un problema",
+        "teleport||t|cloud|Riprende una sessione dal cloud",
+        "remote-control||t|phone|Comandala da claude.ai",
+        "remote-env||t|cloud|Ambiente per le sessioni cloud",
+        "web-setup||t|cloud|Collega GitHub alle sessioni cloud",
+        "desktop||t|screen|Continua nell'app desktop",
+        "mobile||t|phone|App per il telefono",
+        "install-github-app||t|merge|App di GitHub",
+        "install-slack-app||t|forum|App di Slack",
+        "import|codex, gemini, cursor|t|download|Porta qui le impostazioni di altri",
+        "privacy-settings||t|lock|Privacy",
+        "upgrade||t|up|Cambia piano",
+        "usage-credits||t|money|Crediti di utilizzo",
+        "rate-limit-options||t|alarm|Cosa fare quando finisce il limite",
+        "passes||t|gift|Settimane gratis per gli amici",
+        "access||t|shield|Programmi di verifica dell'account",
+        "project|id|t|tag|Progetto per i report",
+        "tags|tag=valore|t|tag|Etichette per i report",
+        "big-bets|area|t|target|I lavori che valgono di più",
+        "focus||t|eye|Solo l'essenziale",
+        "voice|hold, tap, off|t|mic|Dettatura",
+        "tui|classic o fullscreen|t|screen|Interfaccia del terminale",
+        "scroll-speed||t|mouse|Velocità della rotella",
+        "terminal-setup||t|terminal|Prepara il terminale",
+        "setup-bedrock||t|cloud|Amazon Bedrock",
+        "setup-vertex||t|cloud|Google Cloud",
+        "restart||t|reload|Riavvia Claude Code",
+        "radio||t|radio|Claude FM",
+        "buddy||t|pet|Un animaletto accanto alla casella",
+        "stickers||t|gift|Adesivi",
+    ]
+}
+
+fn codex_rows() -> [str] {
+    return [
+        "clear||n|clear|Ricomincia da una conversazione vuota",
+        "model||n|swap|Cambia modello",
+        "effort||n|effort|Quanto si impegna",
+        "plan|cosa fare|n|plan|Prepara un piano prima di scrivere",
+        "permissions||n|hand|Cosa può fare senza chiedere",
+        "resume||n|history|Riprende una conversazione",
+        "diff||n|review|Le modifiche fatte finora",
+        "copy|N|n|copy|Copia l'ultima risposta",
+        "export|file|n|download|Salva la conversazione in un file",
+        "theme||n|palette|Tema chiaro o scuro",
+        "cd|cartella|n|folder|Lavora in un'altra cartella",
+        "exit||n|logout|Chiude la conversazione",
+        "compact||s|compress|Riassume la conversazione e libera spazio",
+        "review|cosa guardare|s|findings|Cerca errori nelle modifiche",
+        "branch|nome|n|worktree|Prova un'altra strada da qui",
+        "fork|!cosa fare|n|worktree|Una copia della conversazione che lavora da sola",
+        "init||s|rocket|Scrive l'AGENTS.md del progetto",
+        "login||t|key|Accedi al tuo account",
+        "status||t|info|Modello, account e limiti",
+        "mcp||t|plug|Server MCP",
+        "skills||t|skill|Skill",
+        "plugins||t|layers|Plugin",
+        "agents||t|groups|Agenti attivi",
+        "experimental||t|test|Funzioni sperimentali",
+    ]
+}
+
+fn agy_rows() -> [str] {
+    return [
+        "clear||n|clear|Ricomincia da una conversazione vuota",
+        "model||n|swap|Cambia modello",
+        "effort||n|effort|Quanto si impegna",
+        "plan|cosa fare|n|plan|Prepara un piano prima di scrivere",
+        "permissions||n|hand|Cosa può fare senza chiedere",
+        "resume||n|history|Riprende una conversazione",
+        "diff||n|review|Le modifiche fatte finora",
+        "copy|N|n|copy|Copia l'ultima risposta",
+        "export|file|n|download|Salva la conversazione in un file",
+        "theme||n|palette|Tema chiaro o scuro",
+        "cd|cartella|n|folder|Lavora in un'altra cartella",
+        "exit||n|logout|Chiude la conversazione",
+        "login||t|key|Accedi al tuo account",
+        "usage||t|money|Quanto resta dei modelli",
+        "mcp||t|plug|Server MCP",
+        "skills||t|skill|Skill",
+        "plugins||t|layers|Plugin",
+        "agents||t|groups|Agenti attivi",
+    ]
+}
+
+// I comandi del servizio `s`, con quelli che ha detto lui e quelli di koli se `koli`.
+fn all(s: agent.Service, who: i64, koli: bool) -> [Command] {
+    var out: [Command] = []
+    if koli {
+        push(mut out, Command(name: "check", hint: "", needs: false, way: "n", icon: "bug", about: "Controlla il codice koli"))
+        push(mut out, Command(name: "start", hint: "", needs: false, way: "n", icon: "play", about: "Esegue il programma koli"))
+        push(mut out, Command(name: "build", hint: "", needs: false, way: "n", icon: "build", about: "Compila il programma koli"))
+    }
+    var rows = claude_rows()
+    if who == 1 { rows = codex_rows() }
+    if who == 2 { rows = agy_rows() }
+    for row in rows {
+        let c = split(row, "|")
+        var way = c[2] + ""
+        // Se l'agente dice di saperlo fare anche qui, si manda a lui.
+        if way == "t" and (index_of(s.commands, c[0]) else -1) >= 0 { way = "s" }
+        let needs = starts_with(c[1], "!")
+        var hint = c[1] + ""
+        if needs { hint = slice(hint, 1, len(hint)) }
+        push(mut out, Command(name: c[0] + "", hint: hint, needs: needs, way: way, icon: c[3] + "", about: c[4] + ""))
+    }
+    // Quelli che non sono in lista: le skill e i comandi del progetto.
+    for i in 0..len(s.commands) {
+        let name = s.commands[i]
+        if starts_with(name, "__") or starts_with(name, "workflow-launch") { continue }
+        var known = false
+        for c in out {
+            if c.name == name { known = true }
+        }
+        if known { continue }
+        var about = ""
+        if i < len(s.abouts) { about = s.abouts[i] + "" }
+        push(mut out, Command(name: name + "", hint: "", needs: false, way: "s", icon: "skill", about: about))
+    }
+    return out
+}
+
+fn find(list: [Command], name: str) -> i64 {
+    for i in 0..len(list) {
+        if list[i].name == name { return i }
+    }
+    return -1
+}

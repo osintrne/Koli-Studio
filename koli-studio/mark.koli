@@ -1,0 +1,689 @@
+// Il testo delle risposte: Markdown letto una volta, disposto in pezzi e poi solo disegnato.
+use text
+use "ui.koli"
+use "field.koli"
+use "syntax.koli"
+
+// Un pezzo di riga con un solo aspetto; `y` è il centro.
+struct Piece {
+    body: str,
+    x: f64,
+    y: f64,
+    w: f64,
+    style: i64,
+    size: f64,
+    // 0 normale, 1 leggero, 2 codice in mezzo al testo, 3 collegamento, 4 codice a blocchi.
+    tone: i64,
+    link: str,
+    // La lingua del codice e lo stato dei colori all'inizio della riga.
+    lang: i64,
+    state: i64,
+    // Cosa c'è tra questo pezzo e il prossimo: 0 niente, 1 uno spazio, 2 una riga nuova, 3 una
+    // colonna della tabella.
+    turn: i64,
+}
+
+// Un riquadro sotto il testo.
+struct Box {
+    // 1 blocco di codice, 2 codice in mezzo al testo, 3 riga di tabella, 4 citazione, 5 punto,
+    // 6 cosa da fare, 7 cosa fatta.
+    kind: i64,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    body: str,
+}
+
+struct Page {
+    pieces: [Piece],
+    boxes: [Box],
+    wide: f64,
+    high: f64,
+    // Quanto è larga davvero la riga più lunga.
+    used: f64,
+    // Il testo da cui viene, per sapere se rifarla.
+    from: str,
+    // Se racconta un errore, o un pensiero: allora è più leggero.
+    wrong: bool,
+    quiet: bool,
+}
+
+// Un tratto di testo con un solo aspetto, prima di andare a capo.
+struct Bit {
+    body: str,
+    style: i64,
+    tone: i64,
+    link: str,
+}
+
+struct Pen {
+    x: f64,
+    y: f64,
+    left: f64,
+    wide: f64,
+    tall: f64,
+}
+
+fn empty() -> Page {
+    return Page(pieces: [], boxes: [], wide: -1.0, high: 0.0, used: 0.0, from: "", wrong: false, quiet: false)
+}
+
+fn body_size() -> f64 {
+    return 14.0
+}
+
+// ---- Leggere una riga
+
+fn bits(s: str, base: i64) -> [Bit] {
+    var out: [Bit] = []
+    var plain = ""
+    var strong = false
+    // Il segno che chiude il corsivo aperto, o zero.
+    var lean = 0
+    var i = 0
+    let n = len(s)
+    while i < n {
+        let c = s[i]
+        let look = style_of(base, strong, lean != 0)
+        if c == '\\' and i + 1 < n and field.sort_of(s[i + 1]) == 2 {
+            plain = plain + chr(s[i + 1])
+            i += 2
+            continue
+        }
+        if c == '`' {
+            let close = index_of(slice(s, i + 1, n), "`") else -1
+            if close > 0 {
+                flush(mut out, plain, look)
+                plain = ""
+                push(mut out, Bit(body: slice(s, i + 1, i + 1 + close), style: 3, tone: 2, link: ""))
+                i += close + 2
+                continue
+            }
+        }
+        if c == '*' and i + 1 < n and s[i + 1] == '*' {
+            flush(mut out, plain, look)
+            plain = ""
+            strong = not strong
+            i += 2
+            continue
+        }
+        if c == '*' or c == '_' {
+            var turn = false
+            if lean == c {
+                turn = i > 0 and s[i - 1] != ' '
+            } else if lean == 0 {
+                turn = opens(s, i)
+            }
+            if turn {
+                flush(mut out, plain, look)
+                plain = ""
+                lean = c - lean
+                i += 1
+                continue
+            }
+        }
+        if c == '[' {
+            let rest = slice(s, i, n)
+            let middle = index_of(rest, "](") else -1
+            if middle > 0 {
+                let close = index_of(slice(rest, middle, len(rest)), ")") else -1
+                if close > 0 {
+                    flush(mut out, plain, look)
+                    plain = ""
+                    push(mut out, Bit(body: slice(rest, 1, middle), style: base, tone: 3, link: slice(rest, middle + 2, middle + close)))
+                    i += middle + close + 1
+                    continue
+                }
+            }
+        }
+        // Un file nominato con la chiocciola si apre.
+        if c == '@' and (i == 0 or s[i - 1] == ' ') and i + 1 < n and field.sort_of(s[i + 1]) == 1 {
+            var end = i + 1
+            while end < n and s[end] > ' ' { end += 1 }
+            flush(mut out, plain, look)
+            plain = ""
+            push(mut out, Bit(body: slice(s, i, end), style: base, tone: 3, link: "open:" + slice(s, i + 1, end)))
+            i = end
+            continue
+        }
+        if c == 'h' and (i == 0 or field.sort_of(s[i - 1]) != 1) {
+            let rest = slice(s, i, n)
+            if starts_with(rest, "https://") or starts_with(rest, "http://") {
+                var end = 0
+                while end < len(rest) and rest[end] > ' ' and rest[end] != ')' and rest[end] != '>' { end += 1 }
+                while end > 0 and (rest[end - 1] == '.' or rest[end - 1] == ',') { end -= 1 }
+                flush(mut out, plain, look)
+                plain = ""
+                let link = slice(rest, 0, end)
+                push(mut out, Bit(body: link, style: base, tone: 3, link: link))
+                i += end
+                continue
+            }
+        }
+        plain = plain + chr(c)
+        i += 1
+    }
+    flush(mut out, plain, style_of(base, strong, lean != 0))
+    return out
+}
+
+// Se il segno in `i` apre un corsivo: comincia una parola e più avanti un altro la chiude.
+fn opens(s: str, i: i64) -> bool {
+    let n = len(s)
+    if i + 2 >= n or s[i + 1] == ' ' or s[i + 1] == s[i] { return false }
+    if i > 0 and field.sort_of(s[i - 1]) == 1 { return false }
+    for j in i + 2..n {
+        if s[j] == s[i] and s[j - 1] != ' ' {
+            if j + 1 == n { return true }
+            if field.sort_of(s[j + 1]) != 1 and s[j + 1] != s[i] { return true }
+        }
+    }
+    return false
+}
+
+fn style_of(base: i64, strong: bool, lean: bool) -> i64 {
+    if lean and (strong or base > 0) { return 6 }
+    if lean { return 5 }
+    if strong { return max(base, 1) }
+    return base
+}
+
+fn flush(out: mut [Bit], plain: str, style: i64) {
+    if len(plain) > 0 { push(mut out, Bit(body: plain, style: style, tone: 0, link: "")) }
+}
+
+// ---- Disporre
+
+fn piece(p: mut Page, body: str, x: f64, y: f64, w: f64, style: i64, size: f64, tone: i64, link: str) {
+    push(mut p.pieces, Piece(body: body, x: x, y: y, w: w, style: style, size: size, tone: tone, link: link, lang: 0, state: 0, turn: 0))
+}
+
+fn end_line(p: mut Page, turn: i64) {
+    let n = len(p.pieces)
+    if n > 0 and p.pieces[n - 1].turn < turn { p.pieces[n - 1].turn = turn }
+}
+
+// Scrive i tratti andando a capo tra le parole.
+fn flow(p: mut Page, pen: mut Pen, all: [Bit], size: f64) {
+    pen.x = pen.left
+    for b in all {
+        let code = b.tone == 2
+        var em = size
+        if code { em = size - 1.0 }
+        var pad = 0.0
+        if code { pad = 4.0 }
+        let s = b.body
+        let stops = ui.text_stops(s, b.style, em)
+        let limit = pen.left + pen.wide
+        var from = 0
+        var i = 0
+        pen.x += pad
+        while i < len(s) {
+            // La prossima parola, con gli spazi che la seguono.
+            var j = i
+            while j < len(s) and s[j] != ' ' { j = field.after(s, j) }
+            if pen.x + stops[j] - stops[from] + pad > limit {
+                if i > from {
+                    place(mut p, pen, b, from, i, stops, em, pad)
+                    end_line(mut p, 1)
+                } else if pen.x > pen.left + pad + 0.5 {
+                    end_line(mut p, 1)
+                } else {
+                    // Una parola più lunga della riga si spezza dove capita.
+                    j = field.after(s, i)
+                    while j < len(s) and s[j] != ' ' and pen.x + stops[field.after(s, j)] - stops[from] + pad <= limit { j = field.after(s, j) }
+                    place(mut p, pen, b, from, j, stops, em, pad)
+                    i = j
+                    from = j
+                    if j >= len(s) { break }
+                }
+                pen.x = pen.left + pad
+                pen.y += pen.tall
+                while i < len(s) and s[i] == ' ' { i += 1 }
+                from = i
+                continue
+            }
+            while j < len(s) and s[j] == ' ' { j += 1 }
+            i = j
+        }
+        if from < len(s) {
+            place(mut p, pen, b, from, len(s), stops, em, pad)
+            pen.x += stops[len(s)] - stops[from] + pad
+        }
+    }
+    pen.y += pen.tall
+    end_line(mut p, 2)
+}
+
+fn place(p: mut Page, pen: Pen, b: Bit, from: i64, to: i64, stops: [f64], em: f64, pad: f64) {
+    let body = slice(b.body, from, to)
+    let shown = trim("." + body)
+    let end = from + len(shown) - 1
+    let w = stops[max(from, end)] - stops[from]
+    let y = pen.y + pen.tall / 2.0
+    if b.tone == 2 {
+        push(mut p.boxes, Box(kind: 2, x: pen.x - pad, y: y - em * 0.78, w: w + pad * 2.0, h: em * 1.56, body: ""))
+    }
+    piece(mut p, body, pen.x, y, w, b.style, em, b.tone, b.link)
+}
+
+fn number_of(s: str) -> i64 {
+    // "12. testo": quanti caratteri prende il numero, o zero.
+    var i = 0
+    while i < len(s) and s[i] >= '0' and s[i] <= '9' { i += 1 }
+    if i > 0 and i < 4 and i + 1 < len(s) and (s[i] == '.' or s[i] == ')') and s[i + 1] == ' ' { return i + 1 }
+    return 0
+}
+
+fn is_table_rule(s: str) -> bool {
+    let row = trim(s)
+    return len(row) > 2 and all_in(row, "|: -") and (index_of(row, "|") else -1) >= 0 and (index_of(row, "-") else -1) >= 0
+}
+
+fn cells(s: str) -> [str] {
+    var row = trim(s)
+    if starts_with(row, "|") { row = slice(row, 1, len(row)) }
+    if ends_with(row, "|") { row = slice(row, 0, len(row) - 1) }
+    var out: [str] = []
+    for c in split(row, "|") { push(mut out, trim(c)) }
+    return out
+}
+
+fn build(body: str, wide: f64) -> Page {
+    var p = empty()
+    p.wide = wide
+    p.from = body
+    let size = body_size()
+    var pen = Pen(x: 0.0, y: 0.0, left: 0.0, wide: wide, tall: 23.0)
+    let rows = split(body, "\n")
+    let n = len(rows)
+    var i = 0
+    // Lo spazio da lasciare prima del prossimo blocco.
+    var gap = 0.0
+    var listing = false
+    while i < n {
+        let raw = rows[i]
+        let row = trim(raw)
+        i += 1
+        if len(row) == 0 {
+            if len(p.pieces) > 0 { gap = 10.0 }
+            continue
+        }
+        if starts_with(row, "```") {
+            let name = trim(slice(row, 3, len(row)))
+            var code: [str] = []
+            while i < n and not starts_with(trim(rows[i]), "```") {
+                push(mut code, rows[i])
+                i += 1
+            }
+            i += 1
+            pen.y += max(gap, 6.0)
+            code_block(mut p, mut pen, code, syntax.language_named(name))
+            gap = 12.0
+            continue
+        }
+        if starts_with(row, "#") {
+            var level = 0
+            while level < len(row) and row[level] == '#' { level += 1 }
+            if level < len(row) and row[level] == ' ' {
+                if pen.y > 0.0 { pen.y += 16.0 }
+                var big = 15.0
+                if level == 1 { big = 20.0 }
+                if level == 2 { big = 17.0 }
+                pen.tall = big * 1.5
+                flow(mut p, mut pen, bits(trim(slice(row, level, len(row))), 1), big)
+                pen.tall = 23.0
+                gap = 6.0
+                continue
+            }
+        }
+        if (row == "---" or row == "***" or row == "___") {
+            pen.y += 14.0
+            pen.y += 4.0
+            pen.y += 15.0
+            gap = 0.0
+            continue
+        }
+        if i < n and starts_with(row, "|") and is_table_rule(rows[i]) {
+            pen.y += gap
+            var lines = [row]
+            i += 1
+            while i < n and starts_with(trim(rows[i]), "|") {
+                push(mut lines, rows[i])
+                i += 1
+            }
+            grid(mut p, mut pen, lines, wide)
+            gap = 12.0
+            continue
+        }
+        if starts_with(row, "> ") {
+            pen.y += gap
+            let top = pen.y
+            pen.y += 5.0
+            pen.left = 14.0
+            pen.wide = wide - 28.0
+            flow(mut p, mut pen, bits(slice(row, 2, len(row)), 0), size)
+            pen.left = 0.0
+            pen.wide = wide
+            pen.y += 5.0
+            // Le righe di una stessa citazione stanno in un riquadro solo.
+            let last = len(p.boxes) - 1
+            var joined = false
+            if last >= 0 { joined = p.boxes[last].kind == 4 and abs(p.boxes[last].y + p.boxes[last].h - top) < 0.5 }
+            if joined {
+                p.boxes[last].h = pen.y - p.boxes[last].y
+            } else {
+                push(mut p.boxes, Box(kind: 4, x: 0.0, y: top, w: wide, h: pen.y - top, body: ""))
+            }
+            gap = 0.0
+            continue
+        }
+        let deep = to_f64(min(4, (indent_of(raw) + 1) / 3)) * 18.0
+        let bullet = starts_with(row, "- ") or starts_with(row, "* ") or starts_with(row, "+ ") or starts_with(row, "• ")
+        let figure = number_of(row)
+        if bullet or figure > 0 {
+            if not listing and pen.y > 0.0 { gap = 8.0 }
+            pen.y += min(gap, 8.0)
+            pen.left = deep + 20.0
+            pen.wide = wide - pen.left
+            let middle = pen.y + pen.tall / 2.0
+            var cut = 2
+            if starts_with(row, "•") { cut = 4 }
+            if figure > 0 {
+                cut = figure + 1
+                let label = slice(row, 0, figure)
+                let w = ui.text_width(label, 0, size)
+                piece(mut p, label + " ", deep + 16.0 - w, middle, w, 0, size, 1, "")
+            } else {
+                let rest = slice(row, cut, len(row))
+                var kind = 5
+                if starts_with(rest, "[ ] ") { kind = 6 }
+                if starts_with(rest, "[x] ") or starts_with(rest, "[X] ") { kind = 7 }
+                if kind == 5 {
+                    push(mut p.boxes, Box(kind: 5, x: deep + 6.0, y: middle - 2.0, w: 4.0, h: 4.0, body: ""))
+                } else {
+                    push(mut p.boxes, Box(kind: kind, x: deep, y: middle - 8.0, w: 16.0, h: 16.0, body: ""))
+                    pen.left += 3.0
+                    pen.wide -= 3.0
+                    cut += 4
+                }
+            }
+            flow(mut p, mut pen, bits(slice(row, cut, len(row)), 0), size)
+            pen.left = 0.0
+            pen.wide = wide
+            pen.y += 2.0
+            gap = 2.0
+            listing = true
+            continue
+        }
+        listing = false
+        pen.y += gap
+        flow(mut p, mut pen, bits(row, 0), size)
+        gap = 0.0
+    }
+    p.high = pen.y
+    var used = 0.0
+    for c in p.pieces { used = max(used, c.x + c.w) }
+    for b in p.boxes { used = max(used, b.x + b.w) }
+    p.used = used
+    return p
+}
+
+fn indent_of(s: str) -> i64 {
+    var i = 0
+    var wide = 0
+    while i < len(s) and (s[i] == ' ' or s[i] == '\t') {
+        wide += 1
+        if s[i] == '\t' { wide += 3 }
+        i += 1
+    }
+    return wide
+}
+
+fn code_block(p: mut Page, pen: mut Pen, code: [str], lang: i64) {
+    let tall = 20.0
+    let top = pen.y
+    var state = 0
+    let t = ui.dark()
+    for i in 0..len(code) {
+        let row = code[i]
+        let y = top + 14.0 + to_f64(i) * tall + tall / 2.0
+        push(mut p.pieces, Piece(body: row, x: 16.0, y: y, w: ui.text_width(row, 3, 12.5), style: 3, size: 12.5, tone: 4, link: "", lang: lang, state: state, turn: 2))
+        let painted = syntax.paint(row, lang, state, t)
+        state = painted.state
+    }
+    let h = to_f64(len(code)) * tall + 28.0
+    push(mut p.boxes, Box(kind: 1, x: 0.0, y: top, w: pen.wide, h: h, body: join(code, "\n")))
+    pen.y = top + h
+}
+
+// Una tabella: colonne larghe quanto serve, o in proporzione se non ci stanno.
+fn grid(p: mut Page, pen: mut Pen, rows: [str], wide: f64) {
+    let head = cells(rows[0])
+    let n = len(head)
+    var need = array(n, 0.0)
+    for r in rows {
+        let row = cells(r)
+        for c in 0..min(n, len(row)) {
+            var w = 0.0
+            for b in bits(row[c], 0) { w += ui.text_width(b.body, b.style, 13.0) + 8.0 }
+            need[c] = max(need[c], min(w, 320.0) + 24.0)
+        }
+    }
+    var total = 0.0
+    for w in need { total += w }
+    let fit = min(1.0, wide / max(1.0, total))
+    let first = pen.y
+    pen.tall = 21.0
+    for i in 0..len(rows) {
+        let row = cells(rows[i])
+        let top = pen.y
+        var bottom = top + 21.0
+        var x = 0.0
+        for c in 0..min(n, len(row)) {
+            pen.y = top + 6.0
+            pen.left = x + 10.0
+            pen.wide = need[c] * fit - 18.0
+            var base = 0
+            if i == 0 { base = 1 }
+            flow(mut p, mut pen, bits(row[c], base), 13.0)
+            if c + 1 < min(n, len(row)) and len(p.pieces) > 0 { p.pieces[len(p.pieces) - 1].turn = 3 }
+            bottom = max(bottom, pen.y)
+            x += need[c] * fit
+        }
+        pen.y = bottom + 6.0
+        // Una riga sì e una no su un fondo appena diverso, invece delle linee.
+        if i % 2 == 0 { push(mut p.boxes, Box(kind: 3, x: 0.0, y: top, w: min(wide, total * fit), h: pen.y - top, body: "")) }
+    }
+    pen.left = 0.0
+    pen.wide = wide
+    pen.tall = 23.0
+    if pen.y < first { pen.y = first }
+}
+
+// ---- Disegnare
+
+fn tone_of(t: ui.Theme, tone: i64) -> i64 {
+    return match tone {
+        1 => t.soft
+        2 => ui.mix(t.ink, t.accent, 0.55)
+        3 => t.accent
+        else => t.ink
+    }
+}
+
+// ---- Scegliere il testo con il mouse
+
+struct Spot {
+    piece: i64,
+    at: i64,
+}
+
+// Chi ha la tastiera quando c'è del testo scelto.
+fn holder() -> i64 {
+    return 9000500
+}
+
+// Il punto del testo più vicino a `mx`, `my`, contati dall'angolo della pagina.
+fn point_at(p: Page, mx: f64, my: f64) -> Spot {
+    let last = len(p.pieces) - 1
+    if my < 0.0 { return Spot(piece: 0, at: 0) }
+    if my > p.high { return Spot(piece: last, at: len(p.pieces[last].body)) }
+    var best = 0
+    var least = 1000000000.0
+    for i in 0..last + 1 {
+        let c = p.pieces[i]
+        let dy = max(0.0, abs(my - c.y) - 11.5)
+        let dx = max(0.0, max(c.x - mx, mx - c.x - c.w))
+        if dy * 4000.0 + dx < least {
+            least = dy * 4000.0 + dx
+            best = i
+        }
+    }
+    let c = p.pieces[best]
+    return Spot(piece: best, at: field.nearest(ui.text_stops(c.body, c.style, c.size), c.body, mx - c.x))
+}
+
+// Dal primo punto al secondo, nell'ordine in cui si leggono.
+fn ordered(c: ui.Choice) -> ui.Choice {
+    if c.p0 < c.p1 or (c.p0 == c.p1 and c.c0 <= c.c1) { return c }
+    return ui.Choice(page: c.page, p0: c.p1, c0: c.c1, p1: c.p0, c1: c.c0)
+}
+
+fn chosen_text(p: Page, given: ui.Choice) -> str {
+    let c = ordered(given)
+    var out = ""
+    for i in c.p0..c.p1 + 1 {
+        let body = p.pieces[i].body
+        var from = 0
+        var to = len(body)
+        if i == c.p0 { from = c.c0 }
+        if i == c.p1 { to = c.c1 }
+        out = out + slice(body, from, max(from, to))
+        if i == c.p1 { break }
+        let turn = p.pieces[i].turn
+        if turn == 1 and not ends_with(out, " ") { out = out + " " }
+        if turn == 2 { out = out + "\n" }
+        if turn == 3 { out = out + "\t" }
+    }
+    return out
+}
+
+// Il testo si sceglie trascinando, una parola con due colpi e un capoverso con tre.
+fn choose(u: mut ui.Ui, p: Page, k: i64, x: f64, y: f64) {
+    if len(p.pieces) == 0 { return }
+    let id = k + 2990
+    let here = ui.over(u, id, x, y, p.wide, p.high)
+    let fresh = here and u.pressed
+    if here and u.cursor == 0 {
+        for c in p.pieces {
+            if ui.within(u.mx, u.my, x + c.x, y + c.y - 11.0, c.w, 22.0) { u.cursor = 2 }
+        }
+    }
+    if ui.drag(mut u, id, x, y, p.wide, p.high) {
+        let spot = point_at(p, u.mx - x, u.my - y)
+        if fresh {
+            u.focus = holder()
+            u.choice = ui.Choice(page: k, p0: spot.piece, c0: spot.at, p1: spot.piece, c1: spot.at)
+            if u.clicks == 2 {
+                let body = p.pieces[spot.piece].body
+                let kind = field.sort_of(body[min(spot.at, len(body) - 1)])
+                while u.choice.c0 > 0 and field.sort_of(body[u.choice.c0 - 1]) == kind { u.choice.c0 -= 1 }
+                while u.choice.c1 < len(body) and field.sort_of(body[u.choice.c1]) == kind { u.choice.c1 += 1 }
+            } else if u.clicks > 2 {
+                while u.choice.p0 > 0 and p.pieces[u.choice.p0 - 1].turn < 2 { u.choice.p0 -= 1 }
+                while u.choice.p1 < len(p.pieces) - 1 and p.pieces[u.choice.p1].turn < 2 { u.choice.p1 += 1 }
+                u.choice.c0 = 0
+                u.choice.c1 = len(p.pieces[u.choice.p1].body)
+            }
+        } else if u.clicks == 1 and u.choice.page == k {
+            u.choice.p1 = spot.piece
+            u.choice.c1 = spot.at
+        }
+    }
+}
+
+// Lo sfondo del testo scelto, e copiarlo.
+fn show_choice(u: mut ui.Ui, p: Page, k: i64, x: f64, y: f64) {
+    if u.choice.page != k or u.focus != holder() { return }
+    let last = len(p.pieces) - 1
+    // Mentre la risposta cresce i pezzi possono cambiare.
+    if last < 0 or max(u.choice.p0, u.choice.p1) > last { return }
+    if ui.hit(mut u, 'A', 2) {
+        u.choice = ui.Choice(page: k, p0: 0, c0: 0, p1: last, c1: len(p.pieces[last].body))
+    }
+    let c = ordered(u.choice)
+    if c.p0 == c.p1 and c.c0 == c.c1 { return }
+    if ui.hit(mut u, 'C', 2) { ui.set_clipboard(chosen_text(p, c)) }
+    for i in c.p0..c.p1 + 1 {
+        let e = p.pieces[i]
+        let stops = ui.text_stops(e.body, e.style, e.size)
+        var from = 0
+        var to = len(e.body)
+        if i == c.p0 { from = min(c.c0, to) }
+        if i == c.p1 { to = min(c.c1, to) }
+        if to > from { ui.rect(x + e.x + stops[from], y + e.y - 11.0, stops[to] - stops[from], 22.0, 3.0, u.t.select) }
+    }
+}
+
+// Disegna la pagina; ritorna il collegamento premuto, o niente. `k` numera ciò che si preme.
+fn show(u: mut ui.Ui, p: Page, k: i64, x: f64, y: f64, top: f64, bottom: f64) -> str {
+    var gone = ""
+    for i in 0..len(p.boxes) {
+        let b = p.boxes[i]
+        let at = y + b.y
+        if at > bottom or at + b.h < top { continue }
+        if b.kind == 1 {
+            ui.rect(x, at, b.w, b.h, 12.0, ui.alpha(u.t.ink, 0.045))
+            let near = ui.over(u, k + 1000 + i, x, at, b.w, b.h)
+            let lit = ui.ease_from(mut u, k + 2000 + i, 0.0, ui.flag(near), 18.0)
+            if lit > 0.02 {
+                ui.dim(lit)
+                if ui.button_sized(mut u, k + 1000 + i, "copy", x + b.w - 22.0, at + 22.0, 28.0, 16.0, u.t.soft) { ui.set_clipboard(b.body) }
+                ui.undim()
+            }
+        } else if b.kind == 2 {
+            ui.rect(x + b.x, at, b.w, b.h, 5.0, ui.alpha(u.t.ink, 0.075))
+        } else if b.kind == 3 {
+            ui.rect(x + b.x, at, b.w, b.h, 8.0, ui.alpha(u.t.ink, 0.045))
+        } else if b.kind == 4 {
+            ui.rect(x + b.x, at, b.w, b.h, 10.0, ui.alpha(u.t.ink, 0.045))
+        } else if b.kind == 6 {
+            ui.dot(x + b.x + 8.0, at + 8.0, 7.0, ui.alpha(u.t.ink, 0.16))
+        } else if b.kind == 7 {
+            ui.icon("done", x + b.x + 8.0, at + 8.0, 17.0, u.t.good)
+        } else {
+            ui.dot(x + b.x + 2.0, at + 2.0, 2.0, u.t.soft)
+        }
+    }
+    for i in 0..len(p.pieces) {
+        let c = p.pieces[i]
+        let at = y + c.y
+        if c.tone != 3 or at < top - 24.0 or at > bottom + 24.0 { continue }
+        if ui.press(mut u, k + i, x + c.x, at - 10.0, c.w, 20.0) { gone = c.link }
+        if ui.over(u, k + i, x + c.x, at - 10.0, c.w, 20.0) {
+            u.cursor = 1
+            ui.rect(x + c.x - 3.0, at - 10.0, c.w + 6.0, 20.0, 6.0, ui.alpha(u.t.accent, 0.14))
+        }
+    }
+    choose(mut u, p, k, x, y)
+    show_choice(mut u, p, k, x, y)
+    for i in 0..len(p.pieces) {
+        let c = p.pieces[i]
+        let at = y + c.y
+        if at < top - 24.0 or at > bottom + 24.0 { continue }
+        if c.tone == 4 {
+            let painted = syntax.paint(c.body, c.lang, c.state, u.t)
+            ui.clip(x + 1.0, at - 12.0, p.wide - 2.0, 24.0)
+            ui.write_spans(c.body, x + c.x, at, c.style, c.size, u.t.ink, painted.spans)
+            ui.unclip()
+            continue
+        }
+        var tone = tone_of(u.t, c.tone)
+        if p.wrong { tone = u.t.bad }
+        if p.quiet and c.tone != 3 { tone = u.t.soft }
+        ui.write(c.body, x + c.x, at, c.style, c.size, tone)
+    }
+    return gone
+}

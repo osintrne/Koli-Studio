@@ -1,0 +1,832 @@
+// Il nucleo dell'interfaccia: la finestra, cosa fa l'utente, i colori, le animazioni
+// e i pezzi più piccoli. Ogni passo ridisegna tutto: chi disegna una cosa le chiede
+// anche se è stata premuta. Il ponte ridipinge poi solo ciò che è cambiato.
+use map
+
+extern "desktop" {
+    fn open_window(title: str, width: f64, height: f64) -> !
+    fn wait_events(ms: i64) -> [f64]!
+    fn event_text(k: i64) -> str
+    fn window_width() -> f64
+    fn window_height() -> f64
+    fn window_scale() -> f64
+    fn set_zoom(zoom: f64)
+    fn set_title(title: str)
+    fn window_look(night: bool, frame: i64)
+    fn set_cursor(kind: i64)
+    fn minimize()
+    fn toggle_maximized()
+    fn is_maximized() -> bool
+    fn toggle_fullscreen()
+    fn drag_window()
+    fn drag_edge(edge: i64)
+    fn typing_at(x: f64, y: f64, height: f64)
+
+    fn begin(color: i64)
+    fn show(pace: bool) -> !
+    fn rect(x: f64, y: f64, w: f64, h: f64, r: f64, color: i64)
+    fn dot(x: f64, y: f64, r: f64, color: i64)
+    fn aura(x: f64, y: f64, w: f64, h: f64, r: f64, power: f64, night: bool)
+    fn orb(x: f64, y: f64, size: f64)
+    fn lattice(x: f64, y: f64, cell: f64, gap: f64, color: i64)
+    fn picture(pic: i64, x: f64, y: f64, w: f64, h: f64, r: f64)
+    fn picture_open(pic: i64, path: str) -> i64!
+    fn picture_size(pic: i64) -> [i64]
+    fn picture_small(pic: i64, most: i64) -> i64
+    fn picture_code(pic: i64, most: i64, png: bool) -> str
+    fn picture_save(pic: i64, path: str) -> !
+    fn clipboard_picture(path: str) -> bool
+    fn window_small(on: bool, w: f64, h: f64)
+    fn corners(x: f64, y: f64, w: f64, h: f64, r: f64, color: i64)
+    fn shadow(x: f64, y: f64, w: f64, h: f64, r: f64, blur: f64, color: i64)
+    fn fade(x: f64, y: f64, w: f64, h: f64, from: i64, to: i64, down: bool)
+    fn clip(x: f64, y: f64, w: f64, h: f64)
+    fn unclip()
+    fn dim(amount: f64)
+    fn undim()
+    fn write(s: str, x: f64, y: f64, style: i64, size: f64, color: i64)
+    fn write_spans(s: str, x: f64, y: f64, style: i64, size: f64, color: i64, spans: [i64])
+    fn text_width(s: str, style: i64, size: f64) -> f64
+    fn text_stops(s: str, style: i64, size: f64) -> [f64]
+    fn icon(name: str, x: f64, y: f64, size: f64, color: i64)
+    fn sign(code: i64, x: f64, y: f64, w: f64, h: f64, color: i64)
+    fn icon_turned(name: str, x: f64, y: f64, size: f64, color: i64, angle: f64)
+
+    fn clipboard_text() -> str
+    fn set_clipboard(text: str)
+    fn find_program(name: str) -> str?
+    fn list_files(path: str) -> [str]!
+    fn walk_files(root: str, most: i64) -> [str]
+    fn walked_stamps() -> [i64]
+    fn watch_files(root: str, most: i64)
+    fn files_changed() -> bool
+    fn file_stamp(path: str) -> i64?
+    fn file_size(path: str) -> i64
+    fn full_path(path: str) -> str
+    fn program_folder() -> str
+    fn pick_folder() -> str?
+    fn pick_files() -> [str]
+    fn visit(link: str)
+}
+
+// ---- I colori
+
+struct Theme {
+    dark: bool,
+    // Dal fondo in su: la finestra, i pannelli, ciò che ci sta sopra. Le parti si staccano
+    // una dall'altra solo con il tono: qui non ci sono linee.
+    frame: i64,
+    card: i64,
+    raised: i64,
+    // Ciò che galleggia: menu e finestrelle.
+    float: i64,
+    hover: i64,
+    press: i64,
+    // Il testo, dal più forte al più leggero.
+    ink: i64,
+    soft: i64,
+    faint: i64,
+    accent: i64,
+    // Il blu delle icone dei file koli, più quieto dell'accento.
+    leaf: i64,
+    select: i64,
+    good: i64,
+    bad: i64,
+    warn: i64,
+    // Il codice.
+    word: i64,
+    quote: i64,
+    number: i64,
+    call: i64,
+    kind: i64,
+    note: i64,
+    sign: i64,
+}
+
+// "#rrggbb" o "#rrggbbaa" come numero: opacità, rosso, verde, blu.
+fn hex(s: str) -> i64 {
+    var v = 0
+    for i in 1..len(s) {
+        v = v * 16 + (index_of("0123456789abcdef", chr(s[i])) else 0)
+    }
+    if len(s) == 9 { return shl(bit_and(v, 255), 24) + shr(v, 8) }
+    return 4278190080 + v
+}
+
+fn dark() -> Theme {
+    return Theme(
+        dark: true,
+        frame: hex("#09090b"),
+        card: hex("#121215"),
+        raised: hex("#1b1b20"),
+        float: hex("#202026"),
+        hover: hex("#ffffff0d"),
+        press: hex("#ffffff18"),
+        ink: hex("#f2f2f4"),
+        soft: hex("#a8a8b1"),
+        faint: hex("#6c6c76"),
+        accent: hex("#a4b2ff"),
+        leaf: hex("#8a93c9"),
+        select: hex("#8c93ff40"),
+        good: hex("#5fd08d"),
+        bad: hex("#f47176"),
+        warn: hex("#eab65c"),
+        word: hex("#c4a7ff"),
+        quote: hex("#a3d9a5"),
+        number: hex("#f0b27a"),
+        call: hex("#8fb6ff"),
+        kind: hex("#7fd4cf"),
+        note: hex("#64646f"),
+        sign: hex("#9a9aa6")
+    )
+}
+
+fn light() -> Theme {
+    return Theme(
+        dark: false,
+        frame: hex("#f3f3f6"),
+        card: hex("#ffffff"),
+        raised: hex("#ffffff"),
+        float: hex("#ffffff"),
+        hover: hex("#0a0a280a"),
+        press: hex("#0a0a2814"),
+        ink: hex("#17171b"),
+        soft: hex("#5a5a66"),
+        faint: hex("#9b9ba7"),
+        accent: hex("#4f52e0"),
+        leaf: hex("#5a62b8"),
+        select: hex("#4f52e02b"),
+        good: hex("#178a48"),
+        bad: hex("#d53a43"),
+        warn: hex("#a56800"),
+        word: hex("#7a3ce0"),
+        quote: hex("#1c7f42"),
+        number: hex("#b45309"),
+        call: hex("#2b5fd9"),
+        kind: hex("#0f7c85"),
+        note: hex("#9a9aa6"),
+        sign: hex("#6b6b77")
+    )
+}
+
+// Lo stesso colore con un'altra opacità, da 0.0 a 1.0.
+fn alpha(color: i64, a: f64) -> i64 {
+    let v = to_i64(255.0 * min(1.0, max(0.0, a)) + 0.5)
+    return shl(v, 24) + bit_and(color, 16777215)
+}
+
+fn part(color: i64, shift: i64) -> f64 {
+    return to_f64(bit_and(shr(color, shift), 255))
+}
+
+// Il colore opaco che si vede con `top` sopra `back`.
+fn cover(back: i64, top: i64) -> i64 {
+    return mix(back, top, part(top, 24) / 255.0)
+}
+
+fn mix(a: i64, b: i64, t: f64) -> i64 {
+    var out = 255
+    var shift = 16
+    while shift >= 0 {
+        let p = part(a, shift)
+        out = out * 256 + to_i64(p + (part(b, shift) - p) * t + 0.5)
+        shift -= 8
+    }
+    return out
+}
+
+// ---- Cosa fa l'utente
+
+// Un ordine da una parte dell'interfaccia al programma, che lo esegue a fine passo.
+struct Order {
+    name: str,
+    about: str,
+    n: i64,
+}
+
+// Il testo scelto in una pagina: la pagina, e il pezzo e il byte dove comincia e dove finisce.
+struct Choice {
+    page: i64,
+    p0: i64,
+    c0: i64,
+    p1: i64,
+    c1: i64,
+}
+
+struct Ui {
+    t: Theme,
+    w: f64,
+    h: f64,
+    // Il puntatore.
+    mx: f64,
+    my: f64,
+    // `down` finché il tasto sinistro è giù; gli altri valgono un solo passo.
+    down: bool,
+    pressed: bool,
+    released: bool,
+    right: bool,
+    middle: bool,
+    clicks: i64,
+    wheel: f64,
+    wheel_x: f64,
+    fine: bool,
+    // La tastiera: il tasto, i modificatori (1 maiusc, 2 ctrl, 4 alt) e il testo scritto.
+    key: i64,
+    mods: i64,
+    typed: str,
+    // Chi ha preso il puntatore e chi la tastiera.
+    active: i64,
+    focus: i64,
+    cursor: i64,
+    // Ciò che sta sopra copre ciò che sta sotto: cinque numeri per zona, dal passo prima.
+    layer: i64,
+    top: i64,
+    covers: [f64],
+    next_covers: [f64],
+    clips: [f64],
+    // Le animazioni: per numero, il valore di adesso.
+    slots: map.Int,
+    values: [f64],
+    moving: bool,
+    dt: f64,
+    now: f64,
+    // Tra quanti millisecondi serve un altro passo anche se non succede niente.
+    again: f64,
+    orders: [Order],
+    // Da quando lampeggia il cursore.
+    blink: f64,
+    // Il menu aperto, o zero, e la riga scelta con la tastiera.
+    menu: i64,
+    pick: i64,
+    choice: Choice,
+}
+
+fn new() -> Ui {
+    return Ui(
+        t: dark(), w: 0.0, h: 0.0,
+        mx: -1000.0, my: -1000.0, down: false, pressed: false, released: false, right: false,
+        middle: false, clicks: 0, wheel: 0.0, wheel_x: 0.0, fine: false,
+        key: 0, mods: 0, typed: "",
+        active: 0, focus: 0, cursor: 0,
+        layer: 0, top: 0, covers: [], next_covers: [], clips: [],
+        slots: map.int(), values: [], moving: false, dt: 0.0, now: 0.0, again: 0.0,
+        orders: [], blink: 0.0, menu: 0, pick: -1,
+        choice: Choice(page: 0, p0: 0, c0: 0, p1: 0, c1: 0)
+    )
+}
+
+fn order(u: mut Ui, name: str, about: str, n: i64) {
+    push(mut u.orders, Order(name: name, about: about, n: n))
+}
+
+// Legge l'evento numero `k`. Ritorna false se basta il prossimo passo per mostrarlo.
+fn feed(u: mut Ui, e: [f64], k: i64) -> bool {
+    let kind = to_i64(e[k * 5])
+    let a = e[k * 5 + 1]
+    let b = e[k * 5 + 2]
+    let c = e[k * 5 + 3]
+    if kind == 1 {
+        u.mx = a
+        u.my = b
+        return false
+    }
+    if kind == 2 {
+        u.mx = a
+        u.my = b
+        // I colpi di fila e i modificatori stanno nello stesso numero.
+        let more = to_i64(e[k * 5 + 4])
+        u.mods = more / 16
+        if c == 0.0 {
+            u.down = true
+            u.pressed = true
+            u.clicks = more % 16
+        }
+        u.right = c == 1.0
+        u.middle = c == 2.0
+        return true
+    }
+    if kind == 3 {
+        u.mx = a
+        u.my = b
+        u.mods = to_i64(e[k * 5 + 4]) / 16
+        if c == 0.0 {
+            u.down = false
+            u.released = true
+        }
+        return c == 0.0
+    }
+    if kind == 4 {
+        u.wheel_x = a
+        u.wheel = b
+        u.fine = c == 1.0
+        u.mods = to_i64(e[k * 5 + 4])
+        return true
+    }
+    if kind == 5 {
+        u.key = to_i64(a)
+        u.mods = to_i64(b)
+        u.blink = u.now
+        return true
+    }
+    if kind == 6 {
+        u.typed = event_text(to_i64(a))
+        u.blink = u.now
+        return true
+    }
+    if kind == 8 {
+        if a == 0.0 {
+            u.down = false
+            u.active = 0
+            return false
+        }
+        // Tornando sulla finestra i file possono essere cambiati.
+        order(mut u, "focus", "", 0)
+        return true
+    }
+    if kind == 9 {
+        order(mut u, "quit", "", 0)
+        return true
+    }
+    if kind == 10 {
+        order(mut u, "dropped", event_text(to_i64(a)), 0)
+        return true
+    }
+    if kind == 11 and not u.down {
+        u.mx = -1000.0
+        u.my = -1000.0
+    }
+    return false
+}
+
+// Prima di disegnare: di chi è il puntatore.
+fn start(u: mut Ui) {
+    u.w = window_width()
+    u.h = window_height()
+    u.layer = 0
+    u.top = 0
+    var i = 0
+    while i < len(u.covers) {
+        if within(u.mx, u.my, u.covers[i], u.covers[i + 1], u.covers[i + 2], u.covers[i + 3]) {
+            u.top = max(u.top, to_i64(u.covers[i + 4]))
+        }
+        i += 5
+    }
+    // Premere fuori da un menu lo chiude, e basta.
+    if u.menu != 0 and u.top == 0 and (u.pressed or u.right) {
+        u.menu = 0
+        u.pressed = false
+        u.right = false
+    }
+    u.next_covers = []
+    u.clips = []
+    u.cursor = 0
+    u.moving = false
+    u.again = 3600000.0
+    begin(u.t.frame)
+}
+
+// Dopo aver disegnato: ciò che valeva per un passo solo si dimentica.
+fn finish(u: mut Ui) {
+    u.covers = copy(u.next_covers)
+    if u.released { u.active = 0 }
+    u.pressed = false
+    u.released = false
+    u.right = false
+    u.middle = false
+    u.wheel = 0.0
+    u.wheel_x = 0.0
+    u.key = 0
+    u.typed = ""
+}
+
+fn within(px: f64, py: f64, x: f64, y: f64, w: f64, h: f64) -> bool {
+    return px >= x and px < x + w and py >= y and py < y + h
+}
+
+// Un tema nuovo, anche per il fondo che il sistema dà alla finestra.
+fn wear(u: mut Ui, t: Theme) {
+    u.t = t
+    window_look(t.dark, t.frame)
+}
+
+// Da qui in poi si disegna sopra tutto il resto, in una zona che copre ciò che c'è sotto.
+fn raise(u: mut Ui, x: f64, y: f64, w: f64, h: f64) {
+    u.layer += 1
+    push(mut u.next_covers, x)
+    push(mut u.next_covers, y)
+    push(mut u.next_covers, w)
+    push(mut u.next_covers, h)
+    push(mut u.next_covers, to_f64(u.layer))
+}
+
+fn lower(u: mut Ui) {
+    u.layer -= 1
+}
+
+// Un ritaglio: fuori non si vede e non si preme.
+fn enter(u: mut Ui, x: f64, y: f64, w: f64, h: f64) {
+    clip(x, y, w, h)
+    push(mut u.clips, x)
+    push(mut u.clips, y)
+    push(mut u.clips, w)
+    push(mut u.clips, h)
+}
+
+// Un ritaglio solo da vedere, senza niente da premere dentro.
+fn enter_plain(x: f64, y: f64, w: f64, h: f64) {
+    clip(x, y, w, h)
+}
+
+fn leave(u: mut Ui) {
+    unclip()
+    for i in 0..4 { pop(mut u.clips) }
+}
+
+// True se il puntatore è qui e niente lo copre; `k` è chi lo chiede.
+fn over(u: Ui, k: i64, x: f64, y: f64, w: f64, h: f64) -> bool {
+    if u.layer != u.top or (u.active != 0 and u.active != k) { return false }
+    if not within(u.mx, u.my, x, y, w, h) { return false }
+    var i = 0
+    while i < len(u.clips) {
+        if not within(u.mx, u.my, u.clips[i], u.clips[i + 1], u.clips[i + 2], u.clips[i + 3]) { return false }
+        i += 4
+    }
+    return true
+}
+
+// Una zona da premere: true quando si lascia il tasto dove lo si era premuto.
+fn press(u: mut Ui, k: i64, x: f64, y: f64, w: f64, h: f64) -> bool {
+    let here = over(u, k, x, y, w, h)
+    if here and u.pressed {
+        u.active = k
+        u.pressed = false
+    }
+    return here and u.active == k and u.released
+}
+
+// Una zona da trascinare: true finché il tasto resta giù.
+fn drag(u: mut Ui, k: i64, x: f64, y: f64, w: f64, h: f64) -> bool {
+    if over(u, k, x, y, w, h) and u.pressed {
+        u.active = k
+        u.pressed = false
+    }
+    return u.active == k
+}
+
+// Il tasto `code` con questi modificatori; chi lo usa lo toglie agli altri.
+fn hit(u: mut Ui, code: i64, mods: i64) -> bool {
+    if u.key != code or u.mods != mods { return false }
+    u.key = 0
+    return true
+}
+
+// ---- Le animazioni
+
+fn slot(u: mut Ui, k: i64, from: f64) -> i64 {
+    let found = map.get_int(u.slots, k) else -1
+    if found >= 0 { return found }
+    push(mut u.values, from)
+    map.set_int(mut u.slots, k, len(u.values) - 1)
+    return len(u.values) - 1
+}
+
+// Il valore numero `k` va verso `to`, in fretta all'inizio e piano alla fine.
+fn ease(u: mut Ui, k: i64, to: f64, speed: f64) -> f64 {
+    return ease_from(mut u, k, to, to, speed)
+}
+
+fn ease_from(u: mut Ui, k: i64, from: f64, to: f64, speed: f64) -> f64 {
+    let at = slot(mut u, k, from)
+    let gap = to - u.values[at]
+    if abs(gap) < 0.004 {
+        u.values[at] = to
+        return to
+    }
+    u.moving = true
+    // Come 1 - e^(-speed * dt), che non dipende da quante immagini al secondo si fanno.
+    let z = speed * u.dt
+    let step = z / (1.0 + z + 0.24 * z * z)
+    u.values[at] += gap * min(1.0, step * 1.12)
+    return u.values[at]
+}
+
+fn set_value(u: mut Ui, k: i64, v: f64) {
+    let at = slot(mut u, k, v)
+    u.values[at] = v
+}
+
+// ---- I pezzi più piccoli
+
+// Un numero per ogni cosa: la famiglia e la posizione.
+fn id(family: i64, n: i64) -> i64 {
+    return family * 1000000 + n
+}
+
+// Un pulsante con la sola icona, con il centro in `x`, `y`.
+fn button(u: mut Ui, k: i64, name: str, x: f64, y: f64) -> bool {
+    return button_sized(mut u, k, name, x, y, 28.0, 18.0, u.t.soft)
+}
+
+fn button_sized(u: mut Ui, k: i64, name: str, x: f64, y: f64, side: f64, size: f64, color: i64) -> bool {
+    let left = x - side / 2.0
+    let top = y - side / 2.0
+    let done = press(mut u, k, left, top, side, side)
+    let here = over(u, k, left, top, side, side)
+    glow(mut u, k, left, top, side, side, side * 0.29, here)
+    let lit = ease(mut u, k + 500000, flag(here), 22.0)
+    icon(name, x, y, size, mix(color, u.t.ink, lit))
+    return done
+}
+
+fn flag(b: bool) -> f64 {
+    if b { return 1.0 }
+    return 0.0
+}
+
+// Lo sfondo di ciò che è sotto il puntatore: appare e sparisce sfumando.
+fn glow(u: mut Ui, k: i64, x: f64, y: f64, w: f64, h: f64, r: f64, here: bool) {
+    let lit = ease(mut u, k, flag(here), 22.0)
+    if lit < 0.01 { return }
+    var a = part(u.t.hover, 24)
+    if u.active == k and u.down { a = part(u.t.press, 24) }
+    rect(x, y, w, h, r, alpha(u.t.hover, a * lit / 255.0))
+}
+
+// Un testo che, se è troppo lungo, sfuma alla fine. `back` è il colore dietro.
+fn line_of(s: str, x: f64, y: f64, w: f64, style: i64, size: f64, color: i64, back: i64) {
+    if text_width(s, style, size) <= w {
+        write(s, x, y, style, size, color)
+        return
+    }
+    clip(x, y - size, w, size * 2.0)
+    write(s, x, y, style, size, color)
+    fade(x + w - 28.0, y - size, 28.0, size * 2.0, alpha(back, 0.0), back, false)
+    unclip()
+}
+
+// Quello che gira mentre si aspetta.
+fn spinner(u: mut Ui, x: f64, y: f64, size: f64, color: i64) {
+    let turn = u.now / 900.0
+    let angle = (turn - to_f64(to_i64(turn))) * 360.0
+    icon_turned("spinner", x, y, size, color, angle)
+    u.moving = true
+}
+
+// La base di menu e finestrelle: l'ombra e il fondo.
+fn sheet(u: Ui, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    var dark_part = 0.13
+    if u.t.dark { dark_part = 0.60 }
+    shadow(x, y + 14.0, w, h, r, 48.0, alpha(0, dark_part))
+    shadow(x, y + 3.0, w, h, r, 10.0, alpha(0, dark_part * 0.5))
+    rect(x, y, w, h, r, u.t.float)
+}
+
+// Un interruttore, con il centro in `x`, `y`. Ritorna true se lo si preme.
+fn switch(u: mut Ui, k: i64, x: f64, y: f64, on: bool) -> bool {
+    let t = ease_from(mut u, k + 1, flag(on), flag(on), 22.0)
+    let done = press(mut u, k, x - 16.0, y - 10.0, 32.0, 20.0)
+    let off_tone = cover(u.t.float, alpha(u.t.ink, 0.16))
+    rect(x - 15.0, y - 9.0, 30.0, 18.0, 9.0, mix(off_tone, u.t.ink, t))
+    dot(x - 6.0 + 12.0 * t, y, 6.5, mix(u.t.soft, u.t.float, t))
+    return done
+}
+
+// Quanto è durata una cosa, come la scrive il LatticeLoader: "3.2s", "1m 4.0s".
+fn lasting(ms: i64) -> str {
+    let tenths = max(0, ms) / 100
+    if tenths < 600 { return to_str(tenths / 10) + "." + to_str(tenths % 10) + "s" }
+    return to_str(tenths / 600) + "m " + to_str(tenths % 600 / 10) + "." + to_str(tenths % 10) + "s"
+}
+
+// Il "LatticeLoader" di React Bits: nove punti che si accendono in tondo, la parola e il
+// tempo. `state`: 0 al lavoro, 1 finito, 2 fallito. Il centro è a `y`; ritorna quanto è largo.
+fn loader(u: mut Ui, k: i64, x: f64, y: f64, state: i64, ms: i64) -> f64 {
+    let cell = 6.0
+    let gap = 2.0
+    let side = cell * 3.0 + gap * 2.0
+    let size = 14.0
+    let over_now = ease_from(mut u, k, flag(state != 0), flag(state != 0), 20.0)
+    var tone = u.t.ink
+    if u.t.dark { tone = hex("#f5f5f5") }
+    if over_now < 0.99 {
+        dim(1.0 - over_now)
+        lattice(x, y - side / 2.0, cell, gap, tone)
+        undim()
+    }
+    if over_now > 0.01 {
+        // Alla fine i punti disegnano una spunta, o una croce.
+        var marks = [2, 3, 5, 7]
+        var mark_tone = hex("#22c55e")
+        if state == 2 {
+            marks = [0, 2, 4, 6, 8]
+            mark_tone = hex("#ef4444")
+        }
+        let grown = 0.9 + 0.1 * over_now
+        dim(over_now)
+        for i in 0..9 {
+            let cx = x + side / 2.0 + (to_f64(i % 3) - 1.0) * (cell + gap) * grown
+            let cy = y + (to_f64(i / 3) - 1.0) * (cell + gap) * grown
+            let on = (index_of(marks, i) else -1) >= 0
+            if on {
+                dot(cx, cy, cell / 2.0 * grown, mark_tone)
+            } else {
+                dot(cx, cy, cell / 2.0 * grown, alpha(tone, 0.15))
+            }
+        }
+        undim()
+    }
+    let left = x + side + size * 0.625
+    var word = "Done in"
+    if state == 2 { word = "Failed after" }
+    if state == 0 { word = "Thinking" }
+    // Le due parole si danno il cambio sfumando.
+    if over_now > 0.01 and over_now < 0.99 {
+        dim(1.0 - over_now)
+        write("Thinking", left, y, 1, size, u.t.ink)
+        undim()
+        dim(over_now)
+        write(word, left, y, 1, size, u.t.ink)
+        undim()
+    } else {
+        write(word, left, y, 1, size, u.t.ink)
+    }
+    let wide = ease_from(mut u, k + 1, text_width(word, 1, size), text_width(word, 1, size), 20.0)
+    let small = size * 0.84
+    let label = lasting(ms)
+    // Ogni cifra occupa lo stesso spazio: il numero non balla.
+    let chip = text_width(label, 3, small) + small
+    let at = left + wide + size * 0.625
+    rect(at, y - small * 0.82, chip, small * 1.64, 6.0, alpha(u.t.ink, 0.07))
+    write(label, at + small * 0.5, y, 3, small, alpha(u.t.ink, 0.75))
+    if state == 0 { u.again = min(u.again, 100.0) }
+    return at + chip - x
+}
+
+// Lo stesso segno in piccolo, per una riga che sta lavorando: il centro è `x`, `y`.
+fn busy(u: Ui, x: f64, y: f64) {
+    lattice(x - 7.0, y - 7.0, 3.8, 1.3, u.t.ink)
+}
+
+// Un pulsante tondo e pieno, con la sola icona.
+fn round_button(u: mut Ui, k: i64, name: str, x: f64, y: f64, r: f64, back: i64, front: i64) -> bool {
+    let done = press(mut u, k, x - r, y - r, r * 2.0, r * 2.0)
+    let here = over(u, k, x - r, y - r, r * 2.0, r * 2.0)
+    let warm = ease_from(mut u, k + 500000, 0.0, flag(here), 20.0)
+    let push_in = ease_from(mut u, k + 600000, 0.0, flag(here and u.down), 26.0)
+    dot(x, y, r * (1.0 - 0.05 * push_in), mix(back, u.t.ink, warm * 0.14))
+    icon(name, x, y, r * 1.06, front)
+    return done
+}
+
+// Come si installa il servizio `who`, con il comando del suo sito.
+fn install_line(who: i64) -> str {
+    let windows = starts_with(slice(program_folder(), 1, 3), ":")
+    if who == 1 {
+        if windows { return "irm https://chatgpt.com/codex/install.ps1 | iex" }
+        return "curl -fsSL https://chatgpt.com/codex/install.sh | sh"
+    }
+    if who == 0 {
+        if windows { return "irm https://claude.ai/install.ps1 | iex" }
+        return "curl -fsSL https://claude.ai/install.sh | bash"
+    }
+    if windows { return "irm https://antigravity.google/cli/install.ps1 | iex" }
+    return "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+}
+
+// ---- I menu
+
+fn toggle_menu(u: mut Ui, k: i64) {
+    u.pick = -1
+    if u.menu == k {
+        u.menu = 0
+    } else {
+        u.menu = k
+    }
+}
+
+// Il menu `k`, se è aperto, largo `w` e con il primo angolo in `x`, `y`: sotto, o sopra se
+// `up`. `marked` è la riga con la spunta. Ritorna la riga scelta o -1.
+fn list(u: mut Ui, k: i64, x: f64, y: f64, w: f64, up: bool, icons: [str], names: [str], notes: [str], marked: i64) -> i64 {
+    if u.menu != k {
+        set_value(mut u, k, 0.0)
+        return -1
+    }
+    let n = len(names)
+    let tall = 34.0
+    let h = to_f64(n) * tall + 12.0
+    let born = ease_from(mut u, k, 0.0, 1.0, 24.0)
+    var top = y
+    if up { top = y - h }
+    raise(mut u, x, top, w, h)
+    var chosen = -1
+    if hit(mut u, 2, 0) { u.menu = 0 }
+    if hit(mut u, 9, 0) { u.pick = (u.pick + 1) % n }
+    if hit(mut u, 8, 0) { u.pick = (max(u.pick, 0) + n - 1) % n }
+    if u.pick >= 0 {
+        if hit(mut u, 1, 0) { chosen = u.pick }
+    }
+    dim(born)
+    if up {
+        top += (1.0 - born) * 8.0
+    } else {
+        top -= (1.0 - born) * 8.0
+    }
+    sheet(u, x, top, w, h, 14.0)
+    for i in 0..n {
+        let y0 = top + 6.0 + to_f64(i) * tall
+        let middle = y0 + tall / 2.0
+        if press(mut u, k + 1 + i, x + 6.0, y0, w - 12.0, tall) { chosen = i }
+        let here = over(u, k + 1 + i, x + 6.0, y0, w - 12.0, tall) or u.pick == i
+        glow(mut u, k + 1 + i, x + 6.0, y0, w - 12.0, tall, 9.0, here)
+        var left = x + 18.0
+        if len(icons) > i and icons[i] != "" {
+            icon(icons[i], left + 8.0, middle, 17.0, u.t.soft)
+            left += 28.0
+        }
+        var room = x + w - 18.0 - left
+        if len(notes) > i and notes[i] != "" {
+            let wide = text_width(notes[i], 0, 12.0)
+            write(notes[i], x + w - 18.0 - wide, middle, 0, 12.0, u.t.faint)
+            room -= wide + 12.0
+        }
+        if marked == i {
+            icon("check", x + w - 24.0, middle, 16.0, u.t.ink)
+            room -= 24.0
+        }
+        line_of(names[i], left, middle, room, 0, 13.0, u.t.ink, u.t.float)
+    }
+    undim()
+    lower(mut u)
+    if chosen >= 0 { u.menu = 0 }
+    return chosen
+}
+
+// ---- Lo scorrimento
+
+struct Scroll {
+    at: f64,
+    to: f64,
+    // Dove si è preso il cursore della barra.
+    grab: f64,
+    lit: f64,
+}
+
+fn scroll() -> Scroll {
+    return Scroll(at: 0.0, to: 0.0, grab: 0.0, lit: -10000.0)
+}
+
+// Muove lo scorrimento di una zona alta `h` con dentro `size`; va chiamata prima di disegnarla.
+fn roll(u: mut Ui, s: mut Scroll, k: i64, x: f64, y: f64, w: f64, h: f64, size: f64) {
+    let limit = max(0.0, size - h)
+    if u.wheel != 0.0 and over(u, k, x, y, w, h) and u.mods != 2 {
+        if limit > 0.0 {
+            s.to = min(limit, max(0.0, s.to - u.wheel))
+            if u.fine { s.at = s.to }
+            s.lit = u.now
+            u.wheel = 0.0
+        }
+    }
+    s.to = min(limit, max(0.0, s.to))
+    let gap = s.to - s.at
+    if abs(gap) < 0.4 {
+        s.at = s.to
+    } else {
+        let z = 20.0 * u.dt
+        s.at += gap * min(1.0, z / (1.0 + z) * 1.15)
+        s.lit = u.now
+        u.moving = true
+    }
+}
+
+// La barra, sottile, sopra il contenuto già disegnato.
+fn bar(u: mut Ui, s: mut Scroll, k: i64, x: f64, y: f64, w: f64, h: f64, size: f64) {
+    if size <= h + 0.5 { return }
+    let track = h - 8.0
+    let length = max(28.0, track * h / size)
+    let room = track - length
+    let top = y + 4.0 + room * s.at / (size - h)
+    let near = over(u, k, x + w - 12.0, y, 12.0, h)
+    if near and u.pressed {
+        u.active = k
+        u.pressed = false
+        if u.my >= top and u.my < top + length {
+            s.grab = u.my - top
+        } else {
+            s.grab = length / 2.0
+        }
+    }
+    if u.active == k {
+        s.to = min(size - h, max(0.0, (u.my - s.grab - y - 4.0) / room * (size - h)))
+        s.at = s.to
+        s.lit = u.now
+    }
+    let hold = near or u.active == k or u.now - s.lit < 700.0
+    if hold and not near and u.active != k { u.again = min(u.again, 720.0 - (u.now - s.lit)) }
+    let held = near or u.active == k
+    let lit = ease_from(mut u, k + 1, 0.0, flag(hold), 9.0)
+    let wide = ease_from(mut u, k + 2, 0.0, flag(held), 18.0)
+    if lit < 0.01 { return }
+    let thick = 4.0 + 3.0 * wide
+    let shade = alpha(u.t.ink, lit * (0.16 + 0.14 * wide))
+    rect(x + w - 3.0 - thick, top, thick, length, thick / 2.0, shade)
+}

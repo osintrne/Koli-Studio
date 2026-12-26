@@ -1,0 +1,290 @@
+// Ciò che l'app ricorda tra una volta e l'altra: i progetti, le conversazioni e l'aspetto.
+use env
+use fs
+use json
+use "ui.koli"
+use "chat.koli"
+use "agent.koli"
+use "project.koli"
+
+struct State {
+    found: bool,
+    dark: bool,
+    zoom: f64,
+    side: bool,
+    panel: f64,
+    here: str,
+    projects: [project.Project],
+    talks: [chat.Talk],
+    // Le ultime scelte: chi risponde, i modelli, i permessi, gli strumenti spenti.
+    mode: str,
+    first: i64,
+    tastes: [agent.Seat],
+    off: [str],
+}
+
+fn folder() -> str {
+    if let roaming = env.env_var("APPDATA") { return ui.full_path(roaming + "/koli-studio") }
+    if let data = env.env_var("XDG_DATA_HOME") { return data + "/koli-studio" }
+    let home = env.env_var("HOME") else "."
+    return home + "/.local/share/koli-studio"
+}
+
+fn blank() -> State {
+    return State(
+        found: false, dark: true, zoom: 1.0, side: true, panel: 0.56, here: "", projects: [], talks: [],
+        mode: "edit", first: -1, tastes: [chat.seat(0), chat.seat(1), chat.seat(2)], off: []
+    )
+}
+
+// ---- Scrivere
+
+fn object(d: mut json.Doc, names: [str], nodes: [i64]) -> i64 {
+    return json.add_object(mut d, names, nodes)
+}
+
+fn step_node(d: mut json.Doc, s: agent.Step) -> i64 {
+    var n: [i64] = []
+    push(mut n, json.add_str(mut d, s.kind))
+    push(mut n, json.add_str(mut d, s.tool))
+    push(mut n, json.add_str(mut d, agent.clipped(s.about)))
+    push(mut n, json.add_str(mut d, s.more))
+    push(mut n, json.add_str(mut d, s.path))
+    push(mut n, json.add_i64(mut d, s.plus))
+    push(mut n, json.add_i64(mut d, s.minus))
+    push(mut n, json.add_i64(mut d, max(1, s.state)))
+    push(mut n, json.add_i64(mut d, s.took))
+    return object(mut d, ["kind", "tool", "about", "more", "path", "plus", "minus", "state", "took"], n)
+}
+
+fn message_node(d: mut json.Doc, m: chat.Message) -> i64 {
+    var steps: [i64] = []
+    for s in m.reply.steps { push(mut steps, step_node(mut d, s)) }
+    var pins: [i64] = []
+    for p in m.pins { push(mut pins, json.add_str(mut d, p.path)) }
+    var n: [i64] = []
+    push(mut n, json.add_i64(mut d, m.who))
+    push(mut n, json.add_str(mut d, m.from))
+    push(mut n, json.add_str(mut d, m.reply.body))
+    push(mut n, json.add_str(mut d, m.reply.failed))
+    push(mut n, json.add_i64(mut d, m.began))
+    push(mut n, json.add_i64(mut d, max(0, m.took)))
+    push(mut n, json.add_array(mut d, steps))
+    push(mut n, json.add_array(mut d, pins))
+    return object(mut d, ["who", "from", "body", "failed", "began", "took", "steps", "pins"], n)
+}
+
+fn seat_node(d: mut json.Doc, s: agent.Seat) -> i64 {
+    var n: [i64] = []
+    push(mut n, json.add_i64(mut d, s.who))
+    push(mut n, json.add_str(mut d, s.model))
+    push(mut n, json.add_str(mut d, s.level))
+    push(mut n, json.add_str(mut d, s.session))
+    return object(mut d, ["who", "model", "level", "session"], n)
+}
+
+fn seats_node(d: mut json.Doc, all: [agent.Seat]) -> i64 {
+    var n: [i64] = []
+    for s in all { push(mut n, seat_node(mut d, s)) }
+    return json.add_array(mut d, n)
+}
+
+fn words_node(d: mut json.Doc, all: [str]) -> i64 {
+    var n: [i64] = []
+    for s in all { push(mut n, json.add_str(mut d, s)) }
+    return json.add_array(mut d, n)
+}
+
+fn talk_node(d: mut json.Doc, t: chat.Talk) -> i64 {
+    var messages: [i64] = []
+    for m in t.messages { push(mut messages, message_node(mut d, m)) }
+    var n: [i64] = []
+    push(mut n, json.add_str(mut d, t.id))
+    push(mut n, json.add_str(mut d, t.title))
+    push(mut n, json.add_str(mut d, t.project))
+    push(mut n, seats_node(mut d, t.seats))
+    push(mut n, json.add_str(mut d, t.mode))
+    push(mut n, json.add_str(mut d, t.parent))
+    push(mut n, json.add_i64(mut d, t.when))
+    push(mut n, json.add_array(mut d, messages))
+    return object(mut d, ["id", "title", "project", "seats", "mode", "parent", "when", "messages"], n)
+}
+
+fn save(s: State, projects: [project.Project], talks: [chat.Talk]) {
+    var d = json.new()
+    var list: [i64] = []
+    for p in projects {
+        let path = json.add_str(mut d, p.path)
+        let open_node = json.add_bool(mut d, p.open)
+        push(mut list, object(mut d, ["path", "open"], [path, open_node]))
+    }
+    var all: [i64] = []
+    for t in talks { push(mut all, talk_node(mut d, t)) }
+    var n: [i64] = []
+    push(mut n, json.add_bool(mut d, s.dark))
+    push(mut n, json.add_f64(mut d, s.zoom))
+    push(mut n, json.add_bool(mut d, s.side))
+    push(mut n, json.add_f64(mut d, s.panel))
+    push(mut n, json.add_str(mut d, s.here))
+    push(mut n, json.add_str(mut d, s.mode))
+    push(mut n, json.add_i64(mut d, s.first))
+    push(mut n, seats_node(mut d, s.tastes))
+    push(mut n, words_node(mut d, s.off))
+    push(mut n, json.add_array(mut d, list))
+    push(mut n, json.add_array(mut d, all))
+    let top = object(mut d, ["dark", "zoom", "side", "panel", "here", "mode", "first", "tastes", "off", "projects", "talks"], n)
+    let body = json.write(d, top)
+    let dir = folder()
+    // Due copie, una alla volta: se il computer si spegne a metà ne resta una buona.
+    fs.make_dir(dir) else return
+    fs.write_file(dir + "/state-copy.json", body) else return
+    fs.write_file(dir + "/state.json", body) else return
+}
+
+// ---- Leggere
+
+fn number(d: json.Doc, n: i64, name: str, other: f64) -> f64 {
+    let k = json.get(d, n, name) else return other
+    if let v = json.as_f64(d, k) { return v }
+    if let v = json.as_i64(d, k) { return to_f64(v) }
+    return other
+}
+
+fn whole(d: json.Doc, n: i64, name: str) -> i64 {
+    return agent.whole(d, n, name)
+}
+
+fn truth(d: json.Doc, n: i64, name: str, other: bool) -> bool {
+    let k = json.get(d, n, name) else return other
+    return json.as_bool(d, k) else other
+}
+
+fn load() -> State {
+    let dir = folder()
+    if let s = load_from(dir + "/state.json") { return s }
+    if let s = load_from(dir + "/state-copy.json") { return s }
+    return blank()
+}
+
+fn load_from(path: str) -> State? {
+    let body = fs.read_file(path) else return none
+    let d = json.parse(body) else return none
+    let top = json.root(d)
+    if json.kind(d, top) != "object" { return none }
+    var s = blank()
+    s.found = true
+    s.dark = truth(d, top, "dark", true)
+    s.zoom = min(2.0, max(0.6, number(d, top, "zoom", 1.0)))
+    s.side = truth(d, top, "side", true)
+    s.panel = min(0.85, max(0.2, number(d, top, "panel", 0.56)))
+    s.here = agent.word(d, top, "here")
+    let mode = agent.word(d, top, "mode")
+    if mode != "" { s.mode = mode }
+    s.first = -1
+    if agent.child(d, top, "first") >= 0 { s.first = min(2, whole(d, top, "first")) }
+    let tastes = seats_from(d, agent.child(d, top, "tastes"))
+    if len(tastes) == 3 {
+        for i in 0..3 {
+            s.tastes[i] = tastes[i]
+            s.tastes[i].who = i
+        }
+    }
+    s.off = words_from(d, agent.child(d, top, "off"))
+    let list = agent.child(d, top, "projects")
+    for i in 0..agent.items(d, list) {
+        let n = json.at(d, list, i) else continue
+        if json.kind(d, n) != "object" { continue }
+        var p = project.new(agent.word(d, n, "path"))
+        p.open = truth(d, n, "open", true)
+        // Una cartella che non c'è più non si mostra, e nemmeno quella dell'app.
+        if p.path != "" and p.path != ui.program_folder() and fs.exists(p.path) { push(mut s.projects, p) }
+    }
+    let all = agent.child(d, top, "talks")
+    for i in 0..agent.items(d, all) {
+        let n = json.at(d, all, i) else continue
+        if json.kind(d, n) != "object" { continue }
+        let t = talk_from(d, n, i)
+        if t.project != ui.program_folder() { push(mut s.talks, t) }
+    }
+    return s
+}
+
+fn words_from(d: json.Doc, all: i64) -> [str] {
+    var out: [str] = []
+    for i in 0..agent.items(d, all) {
+        let n = json.at(d, all, i) else continue
+        push(mut out, json.as_str(d, n) else "")
+    }
+    return out
+}
+
+fn seats_from(d: json.Doc, all: i64) -> [agent.Seat] {
+    var out: [agent.Seat] = []
+    for i in 0..agent.items(d, all) {
+        let n = json.at(d, all, i) else continue
+        push(mut out, agent.Seat(
+            who: min(2, max(0, whole(d, n, "who"))), model: agent.word(d, n, "model"), level: agent.word(d, n, "level"),
+            session: agent.word(d, n, "session"), fork: false
+        ))
+    }
+    return out
+}
+
+fn talk_from(d: json.Doc, n: i64, at: i64) -> chat.Talk {
+    var id = agent.word(d, n, "id")
+    if id == "" { id = "v" + to_str(at) }
+    var seats = seats_from(d, agent.child(d, n, "seats"))
+    // Le conversazioni della prima versione avevano solo il nome del comando.
+    let command = agent.word(d, n, "who")
+    if len(seats) == 0 {
+        let who = match command {
+            "codex" => 1
+            "agy" => 2
+            else => 0
+        }
+        seats = [chat.seat(who)]
+    }
+    if len(seats) > 2 or (len(seats) == 2 and seats[0].who == seats[1].who) { seats = [copy_seat(seats[0])] }
+    var mode = agent.word(d, n, "mode")
+    if mode == "" { mode = "edit" }
+    var t = chat.new_talk(id, agent.word(d, n, "project"), seats, mode)
+    t.title = agent.word(d, n, "title")
+    t.parent = agent.word(d, n, "parent")
+    t.when = whole(d, n, "when")
+    let all = agent.child(d, n, "messages")
+    for i in 0..agent.items(d, all) {
+        let k = json.at(d, all, i) else continue
+        if json.kind(d, k) != "object" { continue }
+        var who = whole(d, k, "who")
+        if agent.child(d, k, "mine") >= 0 {
+            who = seats[0].who
+            if truth(d, k, "mine", false) { who = -1 }
+        }
+        var m = chat.message(who, agent.word(d, k, "body"), whole(d, k, "began"))
+        m.from = agent.word(d, k, "from")
+        m.took = whole(d, k, "took")
+        m.reply.failed = agent.word(d, k, "failed")
+        let session = agent.word(d, k, "session")
+        if session != "" { t.seats[0].session = session }
+        let steps = agent.child(d, k, "steps")
+        for j in 0..agent.items(d, steps) {
+            let e = json.at(d, steps, j) else continue
+            var s = agent.new_step(agent.word(d, e, "kind"), agent.word(d, e, "tool"), agent.word(d, e, "about"), "", agent.word(d, e, "path"))
+            s.more = agent.word(d, e, "more")
+            s.plus = whole(d, e, "plus")
+            s.minus = whole(d, e, "minus")
+            s.state = whole(d, e, "state")
+            s.took = whole(d, e, "took")
+            push(mut m.reply.steps, s)
+        }
+        for path in words_from(d, agent.child(d, k, "pins")) {
+            if fs.exists(path) { push(mut m.pins, chat.pin(path)) }
+        }
+        push(mut t.messages, m)
+    }
+    return t
+}
+
+fn copy_seat(s: agent.Seat) -> agent.Seat {
+    return agent.Seat(who: s.who, model: s.model, level: s.level, session: s.session, fork: s.fork)
+}

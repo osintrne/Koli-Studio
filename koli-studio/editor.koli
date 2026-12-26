@@ -1,0 +1,949 @@
+// L'editor di codice: un file, il cursore, la selezione, annulla e ripeti, la ricerca e
+// gli errori del compilatore accanto alla riga.
+use fs
+use text
+use "ui.koli"
+use "field.koli"
+use "syntax.koli"
+
+// Una modifica: in (row, col) c'era `old` e adesso c'è `new`.
+struct Edit {
+    row: i64,
+    col: i64,
+    old: str,
+    fresh: str,
+    // Il cursore prima.
+    at_row: i64,
+    at_col: i64,
+    when: f64,
+    typed: bool,
+}
+
+// Un errore del compilatore, con le colonne in byte.
+struct Note {
+    row: i64,
+    from: i64,
+    to: i64,
+    what: str,
+}
+
+struct Buffer {
+    path: str,
+    lang: i64,
+    lines: [str],
+    row: i64,
+    col: i64,
+    // L'altro capo della selezione.
+    arow: i64,
+    acol: i64,
+    goal: f64,
+    roll: ui.Scroll,
+    side: ui.Scroll,
+    past: [Edit],
+    later: [Edit],
+    // Quante modifiche c'erano quando si è salvato.
+    saved: i64,
+    // Lo stato dei colori all'inizio di ogni riga, fin dove è noto.
+    states: [i64],
+    stamp: i64,
+    notes: [Note],
+    // La riga più larga vista finora.
+    wide: f64,
+    crlf: bool,
+    unit: str,
+    // La ricerca: riga e colonna di ogni posto trovato.
+    finding: bool,
+    query: field.Field,
+    hits: [i64],
+    hit: i64,
+    // Il cursore va portato in vista al prossimo disegno; 2 al centro.
+    reveal: i64,
+}
+
+struct Range {
+    r0: i64,
+    c0: i64,
+    r1: i64,
+    c1: i64,
+}
+
+fn tall() -> f64 {
+    return 21.0
+}
+
+fn size() -> f64 {
+    return 13.0
+}
+
+// ---- Aprire e salvare
+
+fn from_text(path: str, body: str) -> Buffer {
+    var lines = split(body, "\n")
+    var crlf = false
+    var unit = "    "
+    var known = false
+    for i in 0..len(lines) {
+        let row = lines[i]
+        if ends_with(row, "\r") {
+            lines[i] = slice(row, 0, len(row) - 1)
+            crlf = true
+        }
+        if not known and len(row) > 0 {
+            if row[0] == '\t' {
+                unit = "\t"
+                known = true
+            } else if starts_with(row, "  ") and len(trim(row)) > 0 {
+                if not starts_with(row, "    ") { unit = "  " }
+                known = true
+            }
+        }
+    }
+    return Buffer(
+        path: path, lang: syntax.language(path), lines: lines, row: 0, col: 0, arow: 0, acol: 0,
+        goal: -1.0, roll: ui.scroll(), side: ui.scroll(), past: [], later: [], saved: 0,
+        states: [0], stamp: (ui.file_stamp(path) else 0), notes: [], wide: 0.0, crlf: crlf, unit: unit,
+        finding: false, query: field.new(true), hits: [], hit: 0, reveal: 0
+    )
+}
+
+fn open(path: str) -> Buffer! {
+    if ui.file_size(path) > 8000000 { fail "troppo grande" }
+    let body = try fs.read_file(path)
+    // Un byte zero vuol dire che non è testo.
+    for i in 0..min(len(body), 4000) {
+        if body[i] == 0 { fail "non è testo" }
+    }
+    return from_text(path, body)
+}
+
+fn whole(b: Buffer) -> str {
+    if b.crlf { return join(b.lines, "\r\n") }
+    return join(b.lines, "\n")
+}
+
+fn dirty(b: Buffer) -> bool {
+    return len(b.past) != b.saved
+}
+
+fn save(b: mut Buffer) -> ! {
+    try fs.write_file(b.path, whole(b))
+    b.saved = len(b.past)
+    b.stamp = ui.file_stamp(b.path) else 0
+}
+
+// Rilegge il file se è cambiato sul disco e qui non c'è niente da perdere.
+fn refresh(b: mut Buffer) -> bool {
+    let stamp = ui.file_stamp(b.path) else return false
+    if stamp == b.stamp or dirty(b) { return false }
+    let body = fs.read_file(b.path) else return false
+    b.stamp = stamp
+    if body == whole(b) { return false }
+    let last = len(b.lines) - 1
+    let row = b.row
+    let col = b.col
+    let end = len(b.lines[last])
+    change(mut b, 0, 0, last, end, text.replace(body, "\r\n", "\n"), false, 0.0)
+    b.saved = len(b.past)
+    place(mut b, row, col, false)
+    b.reveal = 0
+    return true
+}
+
+// ---- Le modifiche
+
+fn between(b: Buffer, r: Range) -> str {
+    if r.r0 == r.r1 { return slice(b.lines[r.r0], r.c0, r.c1) }
+    var out = slice(b.lines[r.r0], r.c0, len(b.lines[r.r0]))
+    for i in r.r0 + 1..r.r1 { out = out + "\n" + b.lines[i] }
+    return out + "\n" + slice(b.lines[r.r1], 0, r.c1)
+}
+
+// La selezione, in ordine.
+fn picked(b: Buffer) -> Range {
+    if b.arow < b.row or (b.arow == b.row and b.acol <= b.col) {
+        return Range(r0: b.arow, c0: b.acol, r1: b.row, c1: b.col)
+    }
+    return Range(r0: b.row, c0: b.col, r1: b.arow, c1: b.acol)
+}
+
+fn some(b: Buffer) -> bool {
+    return b.row != b.arow or b.col != b.acol
+}
+
+// Mette `s` al posto di un pezzo; il cursore va dove finisce.
+fn splice(b: mut Buffer, r0: i64, c0: i64, r1: i64, c1: i64, s: str) {
+    let head = slice(b.lines[r0], 0, c0)
+    let tail = slice(b.lines[r1], c1, len(b.lines[r1]))
+    let parts = split(s, "\n")
+    let n = len(parts)
+    let more = n - (r1 - r0 + 1)
+    if more > 0 {
+        for _ in 0..more { push(mut b.lines, "") }
+        var i = len(b.lines) - 1
+        while i - more > r1 {
+            swap(mut b.lines, i, i - more)
+            i -= 1
+        }
+    } else if more < 0 {
+        let less = 0 - more
+        var i = r0 + n
+        while i + less < len(b.lines) {
+            swap(mut b.lines, i, i + less)
+            i += 1
+        }
+        for _ in 0..less { pop(mut b.lines) }
+    }
+    for j in 0..n {
+        var row = parts[j]
+        if j == 0 { row = head + row }
+        if j == n - 1 { row = row + tail }
+        b.lines[r0 + j] = row
+    }
+    b.row = r0 + n - 1
+    b.col = len(parts[n - 1])
+    if n == 1 { b.col += c0 }
+    while len(b.states) > r0 + 1 { pop(mut b.states) }
+    b.arow = b.row
+    b.acol = b.col
+}
+
+fn change(b: mut Buffer, r0: i64, c0: i64, r1: i64, c1: i64, s: str, typed: bool, now: f64) {
+    let old = between(b, Range(r0: r0, c0: c0, r1: r1, c1: c1))
+    if old == s { return }
+    b.later = []
+    b.goal = -1.0
+    if b.saved > len(b.past) { b.saved = -1 }
+    let n = len(b.past)
+    var joined = false
+    if typed and n > 0 and n != b.saved {
+        let e = b.past[n - 1]
+        let close = e.typed and now - e.when < 1200.0
+        let plain = (index_of(s, "\n") else -1) < 0 and (index_of(old, "\n") else -1) < 0
+        if close and plain and len(old) == 0 and len(e.old) == 0 and e.row == r0 and e.col + len(e.fresh) == c0 and s != " " {
+            b.past[n - 1].fresh = e.fresh + s
+            joined = true
+        } else if close and plain and len(s) == 0 and len(e.fresh) == 0 and e.row == r0 and e.col == c1 {
+            b.past[n - 1].old = old + e.old
+            b.past[n - 1].col = c0
+            joined = true
+        }
+    }
+    if joined {
+        b.past[n - 1].when = now
+    } else {
+        let e = Edit(row: r0, col: c0, old: old, fresh: s, at_row: b.row, at_col: b.col, when: now, typed: typed)
+        push(mut b.past, e)
+    }
+    splice(mut b, r0, c0, r1, c1, s)
+    b.reveal = max(b.reveal, 1)
+    // Gli errori sotto seguono le righe, quelli toccati spariscono.
+    let shift = (text.count(s, "\n")) - (r1 - r0)
+    var notes: [Note] = []
+    for e in b.notes {
+        if e.row >= r0 and e.row <= r1 { continue }
+        var row = e.row
+        if row > r1 { row += shift }
+        push(mut notes, Note(row: row, from: e.from, to: e.to, what: e.what))
+    }
+    b.notes = notes
+    if b.finding { search(mut b, false) }
+}
+
+// Mette `s` al posto della selezione.
+fn insert(b: mut Buffer, s: str, typed: bool, now: f64) {
+    let r = picked(b)
+    change(mut b, r.r0, r.c0, r.r1, r.c1, s, typed, now)
+}
+
+// Dove finisce `s` se comincia in (row, col).
+fn end_of(row: i64, col: i64, s: str) -> Range {
+    let parts = split(s, "\n")
+    let n = len(parts)
+    var end = len(parts[n - 1])
+    if n == 1 { end += col }
+    return Range(r0: row, c0: col, r1: row + n - 1, c1: end)
+}
+
+fn undo(b: mut Buffer) {
+    if len(b.past) == 0 { return }
+    let e = pop(mut b.past)
+    let r = end_of(e.row, e.col, e.fresh)
+    splice(mut b, r.r0, r.c0, r.r1, r.c1, e.old)
+    place(mut b, e.at_row, e.at_col, false)
+    push(mut b.later, e)
+    b.reveal = 1
+}
+
+fn redo(b: mut Buffer) {
+    if len(b.later) == 0 { return }
+    let e = pop(mut b.later)
+    let r = end_of(e.row, e.col, e.old)
+    splice(mut b, r.r0, r.c0, r.r1, r.c1, e.fresh)
+    push(mut b.past, e)
+    b.reveal = 1
+}
+
+// ---- Il cursore
+
+fn place(b: mut Buffer, row: i64, col: i64, keep: bool) {
+    b.row = min(len(b.lines) - 1, max(0, row))
+    b.col = min(len(b.lines[b.row]), max(0, col))
+    if not keep {
+        b.arow = b.row
+        b.acol = b.col
+    }
+    b.goal = -1.0
+    b.reveal = 1
+}
+
+fn go_to(b: mut Buffer, row: i64, col: i64) {
+    place(mut b, row, col, false)
+    b.reveal = 2
+}
+
+fn climb(b: mut Buffer, steps: i64, keep: bool) {
+    let row = b.lines[b.row]
+    if b.goal < 0.0 {
+        let stops = ui.text_stops(slice(row, 0, b.col), 3, size())
+        b.goal = stops[len(stops) - 1]
+    }
+    let want = b.goal
+    var to = b.row + steps
+    if to < 0 or to >= len(b.lines) {
+        // Oltre la prima o l'ultima riga si va al loro capo.
+        to = min(len(b.lines) - 1, max(0, to))
+        if to == b.row {
+            var end = 0
+            if steps > 0 { end = len(row) }
+            place(mut b, to, end, keep)
+            return
+        }
+    }
+    let next = b.lines[to]
+    place(mut b, to, field.nearest(ui.text_stops(next, 3, size()), next, want), keep)
+    b.goal = want
+}
+
+fn blank_of(s: str) -> i64 {
+    var i = 0
+    while i < len(s) and (s[i] == ' ' or s[i] == '\t') { i += 1 }
+    return i
+}
+
+fn remark(lang: i64) -> str {
+    return match lang {
+        1, 2, 3, 10 => "//"
+        4, 6, 11 => "#"
+        else => ""
+    }
+}
+
+// Sposta a destra o a sinistra le righe scelte.
+fn shift_rows(b: mut Buffer, right: bool, now: f64) {
+    let r = picked(b)
+    let keep = [b.arow, b.acol, b.row, b.col]
+    var last = r.r1
+    if last > r.r0 and r.c1 == 0 { last -= 1 }
+    var out: [str] = []
+    var moved = array(last - r.r0 + 1, 0)
+    for i in r.r0..last + 1 {
+        let row = b.lines[i]
+        if right {
+            if len(row) == 0 {
+                push(mut out, row)
+                continue
+            }
+            push(mut out, b.unit + row)
+            moved[i - r.r0] = len(b.unit)
+            continue
+        }
+        var cut = 0
+        if starts_with(row, "\t") {
+            cut = 1
+        } else {
+            while cut < len(b.unit) and cut < len(row) and row[cut] == ' ' { cut += 1 }
+        }
+        push(mut out, slice(row, cut, len(row)))
+        moved[i - r.r0] = 0 - cut
+    }
+    let end = len(b.lines[last])
+    change(mut b, r.r0, 0, last, end, join(out, "\n"), false, now)
+    settle(mut b, keep, r.r0, moved)
+}
+
+// Rimette cursore e selezione dopo aver spostato le righe da `first` in giù.
+fn settle(b: mut Buffer, keep: [i64], first: i64, moved: [i64]) {
+    var cols = [keep[1], keep[3]]
+    for i in 0..2 {
+        let row = keep[i * 2] - first
+        if row >= 0 and row < len(moved) { cols[i] = max(0, cols[i] + moved[row]) }
+    }
+    place(mut b, keep[2], cols[1], false)
+    b.arow = keep[0]
+    b.acol = min(cols[0], len(b.lines[b.arow]))
+}
+
+fn toggle_remark(b: mut Buffer, now: f64) {
+    let mark = remark(b.lang)
+    if mark == "" { return }
+    let r = picked(b)
+    let keep = [b.arow, b.acol, b.row, b.col]
+    var last = r.r1
+    if last > r.r0 and r.c1 == 0 { last -= 1 }
+    var all_marked = true
+    var left = 1000
+    for i in r.r0..last + 1 {
+        let row = b.lines[i]
+        if len(trim(row)) == 0 { continue }
+        left = min(left, blank_of(row))
+        if not starts_with(trim(row), mark) { all_marked = false }
+    }
+    var out: [str] = []
+    var moved = array(last - r.r0 + 1, 0)
+    for i in r.r0..last + 1 {
+        let row = b.lines[i]
+        if len(trim(row)) == 0 {
+            push(mut out, row)
+            continue
+        }
+        if all_marked {
+            let at = blank_of(row)
+            var end = at + len(mark)
+            if end < len(row) and row[end] == ' ' { end += 1 }
+            push(mut out, slice(row, 0, at) + slice(row, end, len(row)))
+            moved[i - r.r0] = at - end
+        } else {
+            push(mut out, slice(row, 0, left) + mark + " " + slice(row, left, len(row)))
+            moved[i - r.r0] = len(mark) + 1
+        }
+    }
+    let end = len(b.lines[last])
+    change(mut b, r.r0, 0, last, end, join(out, "\n"), false, now)
+    settle(mut b, keep, r.r0, moved)
+}
+
+// Porta su o giù le righe scelte.
+fn carry(b: mut Buffer, up: bool, now: f64) {
+    let r = picked(b)
+    let keep = [b.arow, b.acol, b.row, b.col]
+    var step = 1
+    if up { step = -1 }
+    if (up and r.r0 == 0) or (not up and r.r1 + 1 >= len(b.lines)) { return }
+    let rows = between(b, Range(r0: r.r0, c0: 0, r1: r.r1, c1: len(b.lines[r.r1])))
+    if up {
+        let other = b.lines[r.r0 - 1]
+        let end = len(b.lines[r.r1])
+        change(mut b, r.r0 - 1, 0, r.r1, end, rows + "\n" + other, false, now)
+    } else {
+        let other = b.lines[r.r1 + 1]
+        change(mut b, r.r0, 0, r.r1 + 1, len(other), other + "\n" + rows, false, now)
+    }
+    place(mut b, keep[2] + step, keep[3], false)
+    b.arow = keep[0] + step
+    b.acol = keep[1]
+}
+
+fn pair_of(c: i64) -> str {
+    return match c {
+        '(' => ")"
+        '[' => "]"
+        '{' => "}"
+        '"' => "\""
+        else => ""
+    }
+}
+
+// Scrive un carattere: chiude le parentesi e salta quelle già chiuse.
+fn write_one(b: mut Buffer, s: str, now: f64) {
+    let row = b.lines[b.row]
+    var next = " "
+    if b.col < len(row) { next = chr(row[b.col]) }
+    if len(s) == 1 and b.lang != 0 and b.lang != 7 {
+        let c = s[0]
+        let closing = c == ')' or c == ']' or c == '}' or c == '"'
+        if closing and next == s and not some(b) {
+            place(mut b, b.row, b.col + 1, false)
+            return
+        }
+        let mate = pair_of(c)
+        if mate != "" and some(b) {
+            let r = picked(b)
+            let inner = between(b, r)
+            change(mut b, r.r0, r.c0, r.r1, r.c1, s + inner + mate, false, now)
+            return
+        }
+        // Un apice dopo una parola di solito chiude, non apre.
+        let after_word = c == '"' and b.col > 0 and field.sort_of(row[b.col - 1]) == 1
+        let free = (index_of(" \t)]},;:", next) else -1) >= 0
+        if mate != "" and free and not after_word {
+            insert(mut b, s + mate, false, now)
+            place(mut b, b.row, b.col - 1, false)
+            return
+        }
+        if c == '}' and not some(b) and len(trim(slice(row, 0, b.col))) == 0 and b.col >= len(b.unit) {
+            change(mut b, b.row, b.col - len(b.unit), b.row, b.col, s, false, now)
+            return
+        }
+    }
+    insert(mut b, s, true, now)
+}
+
+fn new_line(b: mut Buffer, now: f64) {
+    let r = picked(b)
+    let row = b.lines[r.r0]
+    let before = slice(row, 0, r.c0)
+    let after = slice(b.lines[r.r1], r.c1, len(b.lines[r.r1]))
+    let left = slice(row, 0, min(blank_of(row), r.c0))
+    let last = trim(before)
+    let opens = ends_with(last, "{") or ends_with(last, "(") or ends_with(last, "[") or (ends_with(last, ":") and b.lang == 4)
+    if not opens {
+        insert(mut b, "\n" + left, false, now)
+        return
+    }
+    let rest = trim(after)
+    let inner = left + b.unit
+    if starts_with(rest, "}") or starts_with(rest, ")") or starts_with(rest, "]") {
+        insert(mut b, "\n" + inner + "\n" + left, false, now)
+        place(mut b, r.r0 + 1, len(inner), false)
+        return
+    }
+    insert(mut b, "\n" + inner, false, now)
+}
+
+fn erase(b: mut Buffer, forward: bool, word: bool, now: f64) {
+    if some(b) {
+        insert(mut b, "", false, now)
+        return
+    }
+    let row = b.lines[b.row]
+    if forward {
+        if b.col < len(row) {
+            var to = field.after(row, b.col)
+            if word { to = field.word_after(row, b.col) }
+            change(mut b, b.row, b.col, b.row, to, "", true, now)
+        } else if b.row + 1 < len(b.lines) {
+            change(mut b, b.row, b.col, b.row + 1, 0, "", false, now)
+        }
+        return
+    }
+    if b.col > 0 {
+        var to = field.before(row, b.col)
+        if word { to = field.word_before(row, b.col) }
+        // Negli spazi a inizio riga si torna indietro di un passo intero.
+        let step = len(b.unit)
+        let blank = blank_of(row) >= b.col and b.col % step == 0 and b.unit != "\t"
+        if blank and not word { to = b.col - step }
+        var end = b.col
+        if b.col < len(row) and pair_of(row[b.col - 1]) == chr(row[b.col]) and not word and not blank { end += 1 }
+        change(mut b, b.row, to, b.row, end, "", end == b.col, now)
+    } else if b.row > 0 {
+        let up = len(b.lines[b.row - 1])
+        change(mut b, b.row - 1, up, b.row, 0, "", false, now)
+    }
+}
+
+// Usa la tastiera; `page` è quante righe si vedono.
+fn typing(u: mut ui.Ui, b: mut Buffer, page: i64) {
+    if len(u.typed) > 0 {
+        write_one(mut b, u.typed, u.now)
+        u.typed = ""
+    }
+    let k = u.key
+    if k == 0 { return }
+    let keep = bit_and(u.mods, 1) == 1
+    let ctrl = bit_and(u.mods, 2) == 2
+    let alt = bit_and(u.mods, 4) == 4
+    let at_row = b.row
+    let at_col = b.col
+    let row = b.lines[at_row]
+    let r = picked(b)
+    var used = true
+    if k == 1 {
+        new_line(mut b, u.now)
+    } else if k == 3 or k == 4 {
+        erase(mut b, k == 4, ctrl, u.now)
+    } else if k == 5 {
+        if keep or r.r0 != r.r1 {
+            shift_rows(mut b, not keep, u.now)
+        } else {
+            let unit = b.unit
+            insert(mut b, unit, false, u.now)
+        }
+    } else if k == 6 {
+        if some(b) and not keep {
+            place(mut b, r.r0, r.c0, false)
+        } else if at_col == 0 and at_row > 0 {
+            let end = len(b.lines[at_row - 1])
+            place(mut b, at_row - 1, end, keep)
+        } else if ctrl {
+            place(mut b, at_row, field.word_before(row, at_col), keep)
+        } else {
+            place(mut b, at_row, field.before(row, at_col), keep)
+        }
+    } else if k == 7 {
+        if some(b) and not keep {
+            place(mut b, r.r1, r.c1, false)
+        } else if at_col == len(row) {
+            if at_row + 1 < len(b.lines) { place(mut b, at_row + 1, 0, keep) }
+        } else if ctrl {
+            place(mut b, at_row, field.word_after(row, at_col), keep)
+        } else {
+            place(mut b, at_row, field.after(row, at_col), keep)
+        }
+    } else if (k == 8 or k == 9) and alt {
+        carry(mut b, k == 8, u.now)
+    } else if k == 8 {
+        climb(mut b, -1, keep)
+    } else if k == 9 {
+        climb(mut b, 1, keep)
+    } else if k == 10 {
+        // Prima dove comincia il codice, poi il margine.
+        var to = blank_of(row)
+        if at_col == to { to = 0 }
+        if ctrl {
+            place(mut b, 0, 0, keep)
+        } else {
+            place(mut b, at_row, to, keep)
+        }
+    } else if k == 11 {
+        if ctrl {
+            let last = len(b.lines) - 1
+            let end = len(b.lines[last])
+            place(mut b, last, end, keep)
+        } else {
+            place(mut b, at_row, len(row), keep)
+        }
+    } else if k == 12 {
+        climb(mut b, 0 - page, keep)
+    } else if k == 13 {
+        climb(mut b, page, keep)
+    } else if k == 2 and b.finding {
+        b.finding = false
+    } else if ctrl and not alt {
+        used = shortcut(mut b, k, keep, u.now)
+    } else {
+        used = false
+    }
+    if used { u.key = 0 }
+}
+
+fn shortcut(b: mut Buffer, k: i64, keep: bool, now: f64) -> bool {
+    let row = b.lines[b.row]
+    if k == 'A' {
+        let last = len(b.lines) - 1
+        place(mut b, last, len(b.lines[last]), false)
+        b.arow = 0
+        b.acol = 0
+        b.reveal = 0
+    } else if k == 'C' or k == 'X' {
+        // Senza selezione vale la riga intera.
+        if some(b) {
+            ui.set_clipboard(between(b, picked(b)))
+            if k == 'X' { insert(mut b, "", false, now) }
+        } else {
+            ui.set_clipboard(row + "\n")
+            if k == 'X' {
+                if b.row + 1 < len(b.lines) {
+                    change(mut b, b.row, 0, b.row + 1, 0, "", false, now)
+                } else {
+                    change(mut b, b.row, 0, b.row, len(row), "", false, now)
+                }
+            }
+        }
+    } else if k == 'V' {
+        insert(mut b, ui.clipboard_text(), false, now)
+    } else if k == 'Z' and not keep {
+        undo(mut b)
+    } else if k == 'Y' or k == 'Z' {
+        redo(mut b)
+    } else if k == '/' or (k == '7' and keep) {
+        toggle_remark(mut b, now)
+    } else if k == 'D' {
+        // Ripete la riga sotto.
+        let col = b.col
+        change(mut b, b.row, len(row), b.row, len(row), "\n" + row, false, now)
+        place(mut b, b.row, col, false)
+    } else {
+        return false
+    }
+    return true
+}
+
+// ---- La ricerca
+
+fn start_search(b: mut Buffer) {
+    b.finding = true
+    if some(b) and b.row == b.arow {
+        let body = between(b, picked(b))
+        field.set(mut b.query, body)
+    }
+    b.query.from = 0
+    b.query.at = len(b.query.body)
+    search(mut b, true)
+}
+
+// Trova tutti i posti; con `jump` va al primo dopo il cursore.
+fn search(b: mut Buffer, jump: bool) {
+    b.hits = []
+    b.hit = 0
+    let query = b.query.body
+    if len(query) == 0 { return }
+    // Tutto minuscolo vuol dire che le maiuscole non contano.
+    let loose = text.lower(query) == query
+    var first = -1
+    for r in 0..len(b.lines) {
+        var row = b.lines[r]
+        if len(row) < len(query) { continue }
+        if loose { row = text.lower(row) }
+        var from = 0
+        while from + len(query) <= len(row) {
+            let at = index_of(slice(row, from, len(row)), query) else break
+            let col = from + at
+            if first < 0 and (r > b.row or (r == b.row and col + len(query) >= b.col)) { first = len(b.hits) / 2 }
+            push(mut b.hits, r)
+            push(mut b.hits, col)
+            from = col + len(query)
+        }
+        if len(b.hits) > 20000 { break }
+    }
+    b.hit = max(0, first)
+    if jump { show_hit(mut b) }
+}
+
+fn show_hit(b: mut Buffer) {
+    if len(b.hits) == 0 { return }
+    let row = b.hits[b.hit * 2]
+    let col = b.hits[b.hit * 2 + 1]
+    place(mut b, row, col + len(b.query.body), false)
+    b.acol = col
+    b.reveal = 2
+}
+
+fn next_hit(b: mut Buffer, step: i64) {
+    let n = len(b.hits) / 2
+    if n == 0 { return }
+    b.hit = (b.hit + step + n) % n
+    show_hit(mut b)
+}
+
+// ---- Il disegno
+
+// Lo stato dei colori all'inizio della riga `row`.
+fn state_at(b: mut Buffer, row: i64, t: ui.Theme) -> i64 {
+    if b.lang == 0 { return 0 }
+    while len(b.states) <= row {
+        let i = len(b.states) - 1
+        let p = syntax.paint(b.lines[i], b.lang, b.states[i], t)
+        let after = p.state
+        push(mut b.states, after)
+    }
+    return b.states[row]
+}
+
+fn show(u: mut ui.Ui, b: mut Buffer, k: i64, x: f64, y: f64, w: f64, h: f64) {
+    let t = tall()
+    let n = len(b.lines)
+    let digits = len(to_str(n))
+    let gutter = to_f64(max(3, digits)) * 7.8 + 34.0
+    let tx = x + gutter
+    let tw = w - gutter - 8.0
+    let top_pad = 8.0
+    let high = to_f64(n) * t + top_pad + max(0.0, h - t * 4.0)
+    // La barra di ricerca sta sopra: va guardata prima del testo.
+    if b.finding { find_bar(mut u, mut b, k + 10, x + w - 316.0, y + 8.0) }
+    // Le barre di scorrimento prima del testo, che altrimenti prenderebbe il puntatore.
+    let on_bar = u.active == k + 2
+    let here = ui.over(u, k, x, y, w - 12.0, h)
+    if here and u.mx >= tx - 6.0 { u.cursor = 2 }
+    let fresh = here and u.pressed
+    if not on_bar and ui.drag(mut u, k, x, y, w - 12.0, h) {
+        let r = min(n - 1, max(0, to_i64((u.my - y - top_pad + b.roll.at) / t + 100000.0) - 100000))
+        let row = b.lines[r]
+        let c = field.nearest(ui.text_stops(row, 3, size()), row, u.mx - tx + b.side.at)
+        if fresh {
+            u.focus = k
+            u.blink = u.now
+            let line_wise = u.mx < tx - 6.0
+            if u.clicks == 3 or line_wise {
+                if r + 1 < n {
+                    place(mut b, r + 1, 0, false)
+                } else {
+                    place(mut b, r, len(row), false)
+                }
+                b.arow = r
+                b.acol = 0
+            } else if u.clicks == 2 {
+                let from = field.word_before(row, field.after(row, c))
+                var to = c
+                while to < len(row) and field.sort_of(row[to]) == 1 { to += 1 }
+                place(mut b, r, max(to, from), false)
+                b.acol = min(from, b.col)
+            } else {
+                place(mut b, r, c, u.mods == 1)
+            }
+            b.reveal = 0
+        } else if u.clicks == 1 and (r != b.row or c != b.col) {
+            place(mut b, r, c, true)
+            u.blink = u.now
+        }
+        // Trascinando oltre il bordo si scorre.
+        if u.my < y { b.roll.to -= 12.0 }
+        if u.my > y + h { b.roll.to += 12.0 }
+        if u.my < y or u.my > y + h { u.moving = true }
+    }
+    if u.focus == k { typing(mut u, mut b, max(1, to_i64(h / t) - 2)) }
+    if b.reveal > 0 {
+        let top = to_f64(b.row) * t
+        let row = b.lines[b.row]
+        let stops = ui.text_stops(slice(row, 0, b.col), 3, size())
+        let at = stops[len(stops) - 1]
+        if b.reveal == 2 and (top < b.roll.to + t or top > b.roll.to + h - t * 3.0) {
+            b.roll.to = top - h * 0.38
+        } else {
+            if top < b.roll.to { b.roll.to = top }
+            if top + t + top_pad > b.roll.to + h - 8.0 { b.roll.to = top + t + top_pad - h + 8.0 }
+        }
+        if at < b.side.to + 8.0 { b.side.to = max(0.0, at - 40.0) }
+        if at > b.side.to + tw - 24.0 { b.side.to = at - tw + 60.0 }
+        // Scrivendo il testo segue subito, saltando lontano scorre.
+        if abs(b.roll.to - b.roll.at) < h * 0.6 and b.reveal == 1 { b.roll.at = max(0.0, b.roll.to) }
+        b.side.at = b.side.to
+        b.reveal = 0
+    }
+    ui.roll(mut u, mut b.roll, k, x, y, w, h, high)
+    if u.wheel_x != 0.0 and ui.over(u, k, x, y, w, h) { b.side.to -= u.wheel_x }
+    b.side.to = min(max(0.0, b.wide + 60.0 - tw), max(0.0, b.side.to))
+    b.side.at = b.side.to
+    // Le righe contate adesso: scrivendo possono essere cambiate.
+    let now = len(b.lines)
+    let first = max(0, to_i64((b.roll.at - top_pad) / t))
+    let last = min(now, first + to_i64(h / t) + 3)
+    var state = state_at(mut b, min(first, now - 1), u.t)
+    let sel = picked(b)
+    let any = some(b)
+    let focused = u.focus == k
+    ui.clip(x, y, w, h)
+    for r in first..last {
+        let row = b.lines[r]
+        let top = y + top_pad + to_f64(r) * t - b.roll.at
+        let middle = top + t / 2.0
+        let label = to_str(r + 1)
+        var tone = u.t.faint
+        if r == b.row and focused { tone = u.t.soft }
+        if r == b.row and not any and focused { ui.rect(x, top, w, t, 0.0, ui.alpha(u.t.ink, 0.04)) }
+        ui.write(label, tx - 20.0 - ui.text_width(label, 3, 11.5), middle, 3, 11.5, tone)
+        ui.clip(tx - 4.0, y, tw + 12.0, h)
+        let left = tx - b.side.at
+        let stops = ui.text_stops(row, 3, size())
+        b.wide = max(b.wide, stops[len(row)])
+        if any and r >= sel.r0 and r <= sel.r1 {
+            var a = 0.0
+            var z = stops[len(row)]
+            if r == sel.r0 { a = stops[sel.c0] }
+            if r == sel.r1 {
+                z = stops[sel.c1]
+            } else {
+                z += 6.0
+            }
+            if z > a { ui.rect(left + a, top, z - a, t, 2.0, u.t.select) }
+        }
+        if b.finding and len(b.hits) > 0 { paint_hits(u, b, r, stops, left, top, t) }
+        let p = syntax.paint(row, b.lang, state, u.t)
+        state = p.state
+        if len(row) < 3000 {
+            ui.write_spans(row, left, middle, 3, size(), u.t.ink, p.spans)
+        } else {
+            ui.write(slice(row, 0, 3000), left, middle, 3, size(), u.t.ink)
+        }
+        for e in b.notes {
+            if e.row != r { continue }
+            let from = stops[min(e.from, len(row))]
+            let to = max(stops[min(e.to, len(row))], from + 7.0)
+            squiggle(left + from, top + t - 3.0, to - from, u.t.bad)
+            let at = left + stops[len(row)] + 28.0
+            ui.write(e.what, at, middle, 0, 12.5, ui.alpha(u.t.bad, 0.85))
+            break
+        }
+        if focused and r == b.row {
+            field.caret(mut u, left + stops[b.col], middle, size() + 1.5)
+        }
+        ui.unclip()
+    }
+    if b.side.at > 0.5 { ui.fade(tx - 4.0, y, 14.0, h, u.t.card, ui.alpha(u.t.card, 0.0), false) }
+    ui.unclip()
+    ui.bar(mut u, mut b.roll, k + 2, x, y, w, h, high)
+    if b.finding { draw_find(mut u, mut b, k + 10, x + w - 316.0, y + 8.0) }
+}
+
+fn paint_hits(u: ui.Ui, b: Buffer, r: i64, stops: [f64], left: f64, top: f64, t: f64) {
+    // I posti sono in ordine di riga: si cerca a metà.
+    var lo = 0
+    var hi = len(b.hits) / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if b.hits[mid * 2] < r {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let size_of = len(b.query.body)
+    while lo < len(b.hits) / 2 and b.hits[lo * 2] == r {
+        let c = b.hits[lo * 2 + 1]
+        if c + size_of < len(stops) {
+            let a = stops[c]
+            let z = stops[c + size_of]
+            var strong = 0.22
+            if lo == b.hit { strong = 0.5 }
+            ui.rect(left + a - 1.0, top + 1.0, z - a + 2.0, t - 2.0, 3.0, ui.alpha(u.t.warn, strong))
+        }
+        lo += 1
+    }
+}
+
+fn squiggle(x: f64, y: f64, w: f64, color: i64) {
+    var at = 0.0
+    var up = false
+    while at < w {
+        var dy = 1.0
+        if up { dy = 0.0 }
+        ui.rect(x + at, y + dy, min(2.0, w - at), 1.0, 0.0, color)
+        at += 2.0
+        up = not up
+    }
+}
+
+// La barra di ricerca, in due tempi: prima chi la usa, poi il disegno sopra il testo.
+fn find_bar(u: mut ui.Ui, b: mut Buffer, k: i64, x: f64, y: f64) {
+    ui.raise(mut u, x, y, 304.0, 40.0)
+    if ui.hit(mut u, 2, 0) {
+        b.finding = false
+        u.focus = k - 10
+        ui.lower(mut u)
+        return
+    }
+    if u.focus == k and (u.key == 1 or u.key == 8 or u.key == 9) {
+        var step = 1
+        if u.key == 8 or u.mods == 1 { step = -1 }
+        u.key = 0
+        next_hit(mut b, step)
+    }
+    ui.lower(mut u)
+}
+
+fn draw_find(u: mut ui.Ui, b: mut Buffer, k: i64, x: f64, y: f64) {
+    u.layer += 1
+    ui.sheet(u, x, y, 304.0, 40.0, 12.0)
+    let done = field.show(mut u, mut b.query, k, x + 14.0, y + 9.0, 134.0, 22.0, 3, 12.5, 22.0)
+    if done == 1 { search(mut b, true) }
+    var label = "0"
+    if len(b.hits) > 0 { label = to_str(b.hit + 1) + "/" + to_str(len(b.hits) / 2) }
+    ui.write(label, x + 208.0 - ui.text_width(label, 0, 12.0), y + 20.0, 0, 12.0, u.t.faint)
+    if ui.button_sized(mut u, k + 1, "up", x + 226.0, y + 20.0, 26.0, 18.0, u.t.soft) { next_hit(mut b, -1) }
+    if ui.button_sized(mut u, k + 2, "down", x + 254.0, y + 20.0, 26.0, 18.0, u.t.soft) { next_hit(mut b, 1) }
+    if ui.button_sized(mut u, k + 3, "close", x + 284.0, y + 20.0, 26.0, 16.0, u.t.soft) {
+        b.finding = false
+        u.focus = k - 10
+    }
+    u.layer -= 1
+}

@@ -1,0 +1,151 @@
+// La barra laterale: i progetti e le loro conversazioni.
+use "ui.koli"
+use "chat.koli"
+use "project.koli"
+
+struct Side {
+    open: bool,
+    // Chiusa per far posto al pannello: si riapre quando il pannello si chiude.
+    tucked: bool,
+    // Riaperta da chi usa l'app con il pannello aperto: allora resta.
+    asked: bool,
+    roll: ui.Scroll,
+    // Quanto era alta la lista l'ultima volta.
+    size: f64,
+}
+
+fn new() -> Side {
+    return Side(open: true, tucked: false, asked: false, roll: ui.scroll(), size: 0.0)
+}
+
+fn wide() -> f64 {
+    return 252.0
+}
+
+// Quanto tempo fa, in una parola: "ora", "5m", "3h", "2g".
+fn ago(ms: i64) -> str {
+    let s = ms / 1000
+    if s < 60 { return "ora" }
+    if s < 3600 { return to_str(s / 60) + "m" }
+    if s < 86400 { return to_str(s / 3600) + "h" }
+    return to_str(s / 86400) + "g"
+}
+
+fn show(u: mut ui.Ui, v: mut Side, c: mut chat.Chats, talks: [chat.Talk], list: mut [project.Project], here: i64, x: f64, y: f64, h: f64, now: i64) {
+    let k = ui.id(10, 0)
+    let w = wide()
+    let foot = 48.0
+    let room = h - foot
+    ui.roll(mut u, mut v.roll, k, x, y, w, room, v.size)
+    ui.enter(mut u, x, y, w, room)
+    var at = y + 4.0 - v.roll.at
+    let tall = 32.0
+    for i in 0..len(list) {
+        let middle = at + tall / 2.0
+        let left = x + 10.0
+        let wide_row = w - 18.0
+        let key = k + 1000 + i * 10
+        // Una conversazione nuova in questa cartella, o via la cartella dalla lista.
+        var over_row = false
+        for part in [key, key + 1, key + 3] {
+            if ui.over(u, part, left, at, wide_row, tall) { over_row = true }
+        }
+        let lit = ui.ease_from(mut u, key + 2, 0.0, ui.flag(over_row), 22.0)
+        if lit > 0.02 {
+            ui.dim(lit)
+            if ui.button_sized(mut u, key + 3, "close", left + wide_row - 44.0, middle, 24.0, 14.0, u.t.soft) { ui.order(mut u, "forget", "", i) }
+            if ui.button_sized(mut u, key + 1, "add", left + wide_row - 18.0, middle, 24.0, 16.0, u.t.soft) { ui.order(mut u, "new-in", "", i) }
+            ui.undim()
+        }
+        if ui.press(mut u, key, left, at, wide_row - 60.0, tall) {
+            if i == here {
+                list[i].open = not list[i].open
+            } else {
+                list[i].open = true
+                ui.order(mut u, "project", "", i)
+            }
+        }
+        var sign = "folder"
+        if list[i].open { sign = "folder-open" }
+        var tone = ui.mix(u.t.soft, u.t.ink, lit)
+        if i == here { tone = u.t.ink }
+        ui.icon(sign, left + 16.0, middle, 17.0, tone)
+        ui.line_of(list[i].name, left + 34.0, middle, wide_row - 94.0, 1, 13.0, tone, u.t.frame)
+        at += tall + 2.0
+        if not list[i].open { continue }
+        for j in 0..len(talks) {
+            if talks[j].project != list[i].path or talks[j].parent != "" { continue }
+            row(mut u, mut c, talks[j], j, left, at, wide_row, tall, 0.0, now)
+            at += tall + 2.0
+            // Sotto, quelle che ha creato un suo agente.
+            for z in 0..len(talks) {
+                if talks[z].parent != talks[j].id or talks[z].project != list[i].path { continue }
+                row(mut u, mut c, talks[z], z, left, at, wide_row, tall, 18.0, now)
+                at += tall + 2.0
+            }
+        }
+        at += 10.0
+    }
+    v.size = at + v.roll.at - y + 8.0
+    ui.leave(mut u)
+    ui.bar(mut u, mut v.roll, k + 5, x, y, w, room, v.size)
+    let bottom = y + h - foot / 2.0 - 2.0
+    if ui.button(mut u, k + 10, "folder-new", x + 27.0, bottom) { ui.order(mut u, "add-project", "", 0) }
+    var sun = "light"
+    if not u.t.dark { sun = "dark" }
+    if ui.button(mut u, k + 11, sun, x + 61.0, bottom) { ui.order(mut u, "theme", "", 0) }
+}
+
+fn row(u: mut ui.Ui, c: mut chat.Chats, t: chat.Talk, j: i64, x: f64, y: f64, w: f64, h: f64, deep: f64, now: i64) {
+    let k = ui.id(11, j * 10)
+    let middle = y + h / 2.0
+    let on = c.now == j
+    let here = ui.over(u, k, x, y, w, h) or ui.over(u, k + 1, x, y, w, h)
+    let cx = x + w - 18.0
+    if on { ui.rect(x, y, w, h, 10.0, u.t.press) }
+    ui.glow(mut u, k, x, y, w, h, 10.0, here and not on)
+    if here {
+        // Togliere una conversazione chiede conferma: il cestino diventa rosso.
+        var tone = u.t.faint
+        if c.armed == j { tone = u.t.bad }
+        if ui.press(mut u, k + 1, cx - 12.0, middle - 12.0, 24.0, 24.0) {
+            if c.armed == j {
+                ui.order(mut u, "remove-talk", "", j)
+            } else {
+                c.armed = j
+            }
+        }
+        if ui.press(mut u, k, x, y, w - 34.0, h) { ui.order(mut u, "talk", "", j) }
+        if ui.over(u, k + 1, cx - 12.0, middle - 12.0, 24.0, 24.0) {
+            ui.rect(cx - 12.0, middle - 12.0, 24.0, 24.0, 8.0, u.t.press)
+            if c.armed != j { tone = u.t.ink }
+        }
+        ui.icon("delete", cx, middle, 15.0, tone)
+    } else {
+        if c.armed == j { c.armed = -1 }
+        if chat.asking(t) {
+            // Aspetta una risposta.
+            ui.dot(cx, middle, 4.0, u.t.warn)
+        } else if chat.working(t) {
+            ui.busy(u, cx, middle)
+        } else if t.unread {
+            ui.dot(cx, middle, 3.5, u.t.accent)
+        } else {
+            let label = ago(now - t.when)
+            ui.write(label, x + w - 12.0 - ui.text_width(label, 0, 12.0), middle, 0, 12.0, u.t.faint)
+        }
+    }
+    var tone = u.t.soft
+    if on or t.unread { tone = u.t.ink }
+    var back = u.t.frame
+    if on { back = ui.cover(back, u.t.press) }
+    if here and not on { back = ui.cover(back, u.t.hover) }
+    // Chi ci lavora: uno o due loghi.
+    var left = x + 18.0 + deep
+    for s in t.seats {
+        ui.icon(c.services[s.who].logo, left, middle, 13.0, ui.mix(u.t.faint, tone, 0.35))
+        left += 17.0
+    }
+    left -= 1.0
+    ui.line_of(t.title, left, middle, x + w - 44.0 - left, 0, 13.0, tone, back)
+}

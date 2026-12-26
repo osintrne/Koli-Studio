@@ -1,0 +1,504 @@
+// Codex, quello vero: il suo `app-server`, lo stesso che usano le estensioni ufficiali.
+// Resta acceso per tutta la conversazione e parla in JSON-RPC, una riga alla volta.
+use json
+use text
+use time
+use "agent.koli"
+use "claude.koli"
+use "tools.koli"
+
+// I modelli che c'erano quando è nata questa versione; quelli di adesso li dice Codex.
+fn models() -> [agent.Model] {
+    let six = ["low", "medium", "high", "xhigh", "max", "ultra"]
+    return [
+        claude.one("gpt-6.3-astra", "GPT-6.3-Astra", "Il più capace e intuitivo", six, false),
+        claude.one("gpt-6.2-sol", "GPT-6.2-Sol", "Veloce, per il lavoro di ogni giorno", six, false),
+        claude.one("gpt-6-luna", "GPT-6-Luna", "Economico, per i compiti semplici", ["low", "medium", "high", "xhigh", "max"], false),
+    ]
+}
+
+fn open(a: agent.Service, seat: agent.Seat, cwd: str, mode: str, port: i64, token: str, from: str, guide: str) -> agent.Run! {
+    var r = agent.idle()
+    r.job = try agent.job_open(a.path, ["app-server"], cwd, ["STUDIO_TOKEN=" + token])
+    r.kind = "codex"
+    r.cwd = cwd
+    r.model = seat.model
+    r.level = seat.level
+    r.mode = mode
+    r.thread = seat.session
+    agent.call(mut r, "initialize", "{\"clientInfo\":{\"name\":\"koli_studio\",\"title\":\"koli studio\",\"version\":\"2.0\"},\"capabilities\":{\"experimentalApi\":true,\"requestAttestation\":false}}", "init")
+    agent.say(r, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}")
+    agent.call(mut r, "account/read", "{\"refreshToken\":false}", "account")
+    agent.call(mut r, "model/list", "{}", "models")
+    var body = "{\"cwd\":" + json.quote(cwd) + ",\"approvalPolicy\":\"" + policy(mode) + "\",\"sandbox\":\"" + box(mode) + "\""
+    if seat.model != "" { body = body + ",\"model\":" + json.quote(seat.model) }
+    if guide != "" { body = body + ",\"developerInstructions\":" + json.quote(guide) }
+    if port > 0 {
+        // Lo studio, come server di strumenti che non chiedono permesso ogni volta.
+        let url = "http://127.0.0.1:" + to_str(port) + "/mcp/" + from
+        body = body + ",\"config\":{\"mcp_servers.studio.url\":" + json.quote(url)
+        body = body + ",\"mcp_servers.studio.bearer_token_env_var\":\"STUDIO_TOKEN\",\"mcp_servers.studio.tool_timeout_sec\":7200"
+        body = body + ",\"mcp_servers.studio.default_tools_approval_mode\":\"approve\"}"
+    }
+    if seat.session != "" {
+        var how = "thread/resume"
+        if seat.fork { how = "thread/fork" }
+        agent.call(mut r, how, "{\"threadId\":" + json.quote(seat.session) + "," + slice(body, 1, len(body)) + ",\"excludeTurns\":true}", "thread")
+    } else {
+        agent.call(mut r, "thread/start", body + "}", "thread")
+    }
+    return r
+}
+
+fn policy(mode: str) -> str {
+    return match mode {
+        "ask" => "untrusted"
+        "free" => "never"
+        else => "on-request"
+    }
+}
+
+fn box(mode: str) -> str {
+    return match mode {
+        "free" => "danger-full-access"
+        "plan" => "read-only"
+        else => "workspace-write"
+    }
+}
+
+fn box_of(mode: str) -> str {
+    return match mode {
+        "free" => "{\"type\":\"dangerFullAccess\"}"
+        "plan" => "{\"type\":\"readOnly\",\"networkAccess\":false}"
+        else => "{\"type\":\"workspaceWrite\",\"writableRoots\":[],\"networkAccess\":false,\"excludeTmpdirEnvVar\":false,\"excludeSlashTmp\":false}"
+    }
+}
+
+fn send(r: mut agent.Run, prompt: str, pins: [str]) {
+    if not r.ready {
+        r.prompt = prompt
+        r.pins = copy(pins)
+        return
+    }
+    if prompt == "/compact" {
+        agent.call(mut r, "thread/compact/start", "{\"threadId\":" + json.quote(r.thread) + "}", "compact")
+        return
+    }
+    if prompt == "/review" or starts_with(prompt, "/review ") {
+        let what = trim(slice(prompt, 7, len(prompt)))
+        var target = "{\"type\":\"uncommittedChanges\"}"
+        if what != "" { target = "{\"type\":\"custom\",\"instructions\":" + json.quote(what) + "}" }
+        agent.call(mut r, "review/start", "{\"threadId\":" + json.quote(r.thread) + ",\"target\":" + target + ",\"delivery\":\"inline\"}", "turn")
+        return
+    }
+    var input = "{\"type\":\"text\",\"text\":" + json.quote(prompt) + ",\"text_elements\":[]}"
+    for p in pins {
+        if claude.image_kind(p) != "" { input = input + ",{\"type\":\"localImage\",\"path\":" + json.quote(p) + "}" }
+    }
+    var body = "{\"threadId\":" + json.quote(r.thread) + ",\"input\":[" + input + "],\"approvalPolicy\":\"" + policy(r.mode) + "\",\"sandboxPolicy\":" + box_of(r.mode)
+    var judge = "user"
+    if r.mode == "auto" { judge = "auto_review" }
+    body = body + ",\"approvalsReviewer\":\"" + judge + "\",\"summary\":\"detailed\""
+    if r.model != "" { body = body + ",\"model\":" + json.quote(r.model) }
+    if r.level != "" { body = body + ",\"effort\":" + json.quote(r.level) }
+    agent.call(mut r, "turn/start", body + "}", "turn")
+}
+
+// Modello, impegno e permessi si dicono a ogni turno: non serve riaccenderlo.
+fn tune(r: mut agent.Run, seat: agent.Seat, mode: str) -> bool {
+    r.model = seat.model
+    r.level = seat.level
+    r.mode = mode
+    return true
+}
+
+fn halt(r: mut agent.Run) {
+    if r.turn == "" { return }
+    let body = "{\"threadId\":" + json.quote(r.thread) + ",\"turnId\":" + json.quote(r.turn) + "}"
+    agent.call(mut r, "turn/interrupt", body, "halt")
+}
+
+fn answer(r: agent.Run, a: agent.Ask, how: i64, said: str) {
+    var body = ""
+    if a.kind == 2 {
+        for q in a.questions {
+            var list = ""
+            for i in 0..len(q.names) {
+                if not q.picked[i] { continue }
+                if list != "" { list = list + "," }
+                list = list + json.quote(q.names[i])
+            }
+            if list == "" and how > 0 { list = json.quote(said) }
+            if body != "" { body = body + "," }
+            body = body + json.quote(q.id) + ":{\"answers\":[" + list + "]}"
+        }
+        body = "{\"answers\":{" + body + "}}"
+    } else if a.tool == "permissions" {
+        var scope = "turn"
+        if how == 2 { scope = "session" }
+        var given = "{}"
+        if how > 0 { given = a.given }
+        body = "{\"permissions\":" + given + ",\"scope\":\"" + scope + "\"}"
+    } else if a.tool == "elicitation" {
+        var act = "decline"
+        if how > 0 { act = "accept" }
+        body = "{\"action\":\"" + act + "\",\"content\":null,\"_meta\":null}"
+    } else {
+        let word = match how {
+            0 => "decline"
+            1 => "accept"
+            else => "acceptForSession"
+        }
+        body = "{\"decision\":\"" + word + "\"}"
+    }
+    agent.say(r, "{\"jsonrpc\":\"2.0\",\"id\":" + a.id + ",\"result\":" + body + "}")
+}
+
+// ---- Ciò che racconta
+
+fn line(r: mut agent.Run, m: mut agent.Reply, a: mut agent.Service, d: json.Doc) {
+    let top = json.root(d)
+    let method = agent.word(d, top, "method")
+    let n = agent.child(d, top, "params")
+    if method == "" {
+        let id = agent.child(d, top, "id")
+        if id < 0 { return }
+        let what = agent.answered(mut r, json.as_i64(d, id) else -1)
+        reply(mut r, mut m, mut a, d, top, what)
+        return
+    }
+    if agent.child(d, top, "id") >= 0 {
+        wants(r, mut m, d, agent.raw(d, top, "id"), method, n)
+        return
+    }
+    event(mut r, mut m, mut a, d, method, n)
+}
+
+fn reply(r: mut agent.Run, m: mut agent.Reply, a: mut agent.Service, d: json.Doc, top: i64, what: str) {
+    let wrong = agent.child(d, top, "error")
+    if wrong >= 0 {
+        if what == "models" or what == "halt" or what == "account" { return }
+        m.failed = agent.word(d, wrong, "message")
+        if m.failed == "" { m.failed = json.write(d, wrong) }
+        agent.close_steps(mut m, false)
+        r.busy = false
+        return
+    }
+    let body = agent.child(d, top, "result")
+    if what == "models" {
+        learn(mut a, d, agent.child(d, body, "data"))
+    } else if what == "account" {
+        // Senza un account proverebbe a lungo prima di dirlo: meglio chiederlo subito.
+        let who = agent.word(d, agent.child(d, body, "account"), "type")
+        if who != "" or not agent.yes(d, body, "requiresOpenaiAuth") { return }
+        m.failed = "Accedi a Codex"
+        agent.close_steps(mut m, false)
+        r.prompt = ""
+        r.pins = []
+        r.busy = false
+        agent.job_stop(r.job)
+    } else if what == "thread" {
+        let id = agent.word(d, agent.child(d, body, "thread"), "id")
+        r.thread = id
+        m.session = id
+        r.ready = true
+        if r.prompt != "" {
+            let prompt = r.prompt
+            let pins = copy(r.pins)
+            r.prompt = ""
+            r.pins = []
+            send(mut r, prompt, pins)
+        }
+    } else if what == "turn" {
+        r.turn = agent.word(d, agent.child(d, body, "turn"), "id")
+    }
+}
+
+fn learn(a: mut agent.Service, d: json.Doc, all: i64) {
+    var out: [agent.Model] = []
+    for i in 0..agent.items(d, all) {
+        let n = json.at(d, all, i) else continue
+        if agent.yes(d, n, "hidden") { continue }
+        var levels: [str] = []
+        let given = agent.child(d, n, "supportedReasoningEfforts")
+        for j in 0..agent.items(d, given) {
+            let e = json.at(d, given, j) else continue
+            push(mut levels, agent.word(d, e, "reasoningEffort"))
+        }
+        push(mut out, claude.one(agent.word(d, n, "id"), agent.word(d, n, "displayName"), agent.word(d, n, "description"), levels, false))
+    }
+    if len(out) > 0 { a.models = out }
+}
+
+fn event(r: mut agent.Run, m: mut agent.Reply, a: mut agent.Service, d: json.Doc, method: str, n: i64) {
+    if method == "turn/started" {
+        r.turn = agent.word(d, agent.child(d, n, "turn"), "id")
+        r.busy = true
+    } else if method == "turn/completed" {
+        let turn = agent.child(d, n, "turn")
+        let wrong = agent.child(d, turn, "error")
+        if wrong >= 0 and r.halted == 0 {
+            let said = agent.word(d, wrong, "message")
+            if said != "" { m.failed = said }
+        }
+        agent.close_steps(mut m, r.halted == 0 and m.failed == "")
+        r.live.done = true
+        r.busy = false
+        r.halted = 0
+        r.turn = ""
+    } else if method == "error" {
+        let said = agent.word(d, agent.child(d, n, "error"), "message")
+        if agent.yes(d, n, "willRetry") {
+            // «Reconnecting... 2/5»: bastano i numeri.
+            m.note = "…"
+            for part in split(said, " ") {
+                if text.contains(part, "/") and len(part) < 8 { m.note = part }
+            }
+        } else {
+            m.failed = said
+        }
+    } else if method == "item/agentMessage/delta" {
+        m.note = ""
+        agent.thought(mut m)
+        let id = agent.word(d, n, "itemId")
+        if r.block_key != id {
+            r.block_key = id
+            agent.settle(mut m)
+        }
+        m.body = m.body + agent.word(d, n, "delta")
+    } else if method == "item/reasoning/summaryTextDelta" or method == "item/reasoning/textDelta" {
+        agent.think(mut m, text.replace(agent.word(d, n, "delta"), "**", ""))
+    } else if method == "item/reasoning/summaryPartAdded" {
+        if agent.whole(d, n, "summaryIndex") > 0 { agent.think(mut m, "\n\n") }
+    } else if method == "item/commandExecution/outputDelta" {
+        let k = agent.find_step(m, agent.word(d, n, "itemId"))
+        if k >= 0 { m.steps[k].more = agent.clipped(m.steps[k].more + agent.word(d, n, "delta")) }
+    } else if method == "item/fileChange/patchUpdated" {
+        changes(mut r, mut m, d, agent.word(d, n, "itemId"), agent.child(d, n, "changes"), false)
+    } else if method == "turn/plan/updated" {
+        m.todos = []
+        let all = agent.child(d, n, "plan")
+        for i in 0..agent.items(d, all) {
+            let t = json.at(d, all, i) else continue
+            var state = 0
+            let said = agent.word(d, t, "status")
+            if said == "inProgress" { state = 1 }
+            if said == "completed" { state = 2 }
+            push(mut m.todos, agent.Todo(name: agent.word(d, t, "step"), state: state))
+        }
+    } else if method == "account/rateLimits/updated" {
+        let first = agent.child(d, agent.child(d, n, "rateLimits"), "primary")
+        if first >= 0 {
+            a.used = agent.real(d, first, "usedPercent") / 100.0
+            a.renews = agent.whole(d, first, "resetsAt")
+        }
+    } else if method == "item/started" or method == "item/completed" {
+        item(mut r, mut m, d, agent.child(d, n, "item"), method == "item/completed")
+    } else if method == "thread/compacted" {
+        m.note = ""
+    }
+}
+
+fn item(r: mut agent.Run, m: mut agent.Reply, d: json.Doc, n: i64, done: bool) {
+    let what = agent.word(d, n, "type")
+    let key = agent.word(d, n, "id")
+    if what == "agentMessage" {
+        if done and r.block_key != key {
+            // Non è arrivato a pezzi.
+            agent.settle(mut m)
+            m.body = agent.word(d, n, "text")
+        }
+        if done { r.block_key = "" }
+        return
+    }
+    if what == "reasoning" {
+        if done {
+            agent.thought(mut m)
+        } else {
+            agent.think(mut m, "")
+        }
+        return
+    }
+    if what == "exitedReviewMode" {
+        // Il giudizio arriva tutto insieme.
+        if done and m.body == "" { m.body = agent.word(d, n, "review") }
+        return
+    }
+    if what == "enteredReviewMode" { return }
+    if what == "contextCompaction" {
+        m.note = "compact"
+        if done { m.note = "" }
+        return
+    }
+    if what == "fileChange" {
+        changes(mut r, mut m, d, key, agent.child(d, n, "changes"), done)
+        if done {
+            let state = agent.word(d, n, "status")
+            for i in 0..agent.items(d, agent.child(d, n, "changes")) {
+                agent.finish(mut m, key + ":" + to_str(i), state == "completed", "")
+                let k = agent.find_step(m, key + ":" + to_str(i))
+                if k >= 0 and state == "declined" { m.steps[k].state = 3 }
+            }
+        }
+        return
+    }
+    var kind = "other"
+    var tool = ""
+    var about = ""
+    if what == "commandExecution" {
+        kind = "run"
+        tool = "Bash"
+        about = command_of(d, n)
+    } else if what == "mcpToolCall" or what == "dynamicToolCall" {
+        let server = agent.word(d, n, "server")
+        tool = agent.word(d, n, "tool")
+        if server != "" { tool = "mcp__" + server + "__" + tool }
+        let t = tools.find(tool)
+        kind = t.kind
+        about = t.about
+    } else if what == "webSearch" {
+        kind = "web"
+        tool = "WebSearch"
+        about = agent.word(d, n, "query")
+    } else if what == "collabAgentToolCall" {
+        kind = "agent"
+        tool = "Agent"
+        about = agent.word(d, n, "prompt")
+        if about == "" { about = agent.word(d, n, "tool") }
+    } else if what == "imageView" {
+        kind = "read"
+        about = agent.short(agent.word(d, n, "path"), r.cwd)
+    } else if what == "imageGeneration" {
+        about = agent.word(d, n, "revisedPrompt")
+    } else if what == "plan" {
+        if done {
+            agent.settle(mut m)
+            m.body = agent.word(d, n, "text")
+        }
+        return
+    } else {
+        return
+    }
+    var k = agent.find_step(m, key)
+    if k < 0 {
+        agent.thought(mut m)
+        k = agent.add_step(mut m, agent.new_step(kind, tool, about, key, ""))
+    } else if about != "" {
+        m.steps[k].about = about
+    }
+    // Per gli strumenti dello studio: cosa gli è stato chiesto.
+    let given = agent.child(d, n, "arguments")
+    if given >= 0 and json.kind(d, given) == "object" {
+        var s = m.steps[k]
+        agent.describe(mut s, tool, r.cwd, d, given)
+        if s.about == "" { s.about = about }
+        m.steps[k] = s
+    }
+    if not done { return }
+    let state = agent.word(d, n, "status")
+    var more = agent.word(d, n, "aggregatedOutput")
+    if more == "" { more = agent.plain(d, agent.child(d, agent.child(d, n, "result"), "content")) }
+    let wrong = agent.child(d, n, "error")
+    if wrong >= 0 { more = agent.word(d, wrong, "message") }
+    agent.finish(mut m, key, state == "completed" or state == "", more)
+    if state == "declined" { m.steps[k].state = 3 }
+}
+
+// Il comando senza la shell che lo esegue: `/bin/bash -lc 'ls'` è `ls`.
+fn command_of(d: json.Doc, n: i64) -> str {
+    let all = agent.child(d, n, "commandActions")
+    if agent.items(d, all) == 1 {
+        let one = json.at(d, all, 0) else -1
+        let said = agent.word(d, one, "command")
+        if said != "" { return said }
+    }
+    return agent.word(d, n, "command")
+}
+
+// I file di una modifica, un passo ciascuno.
+fn changes(r: mut agent.Run, m: mut agent.Reply, d: json.Doc, key: str, all: i64, done: bool) {
+    for i in 0..agent.items(d, all) {
+        let c = json.at(d, all, i) else continue
+        let path = agent.word(d, c, "path")
+        let kind = agent.word(d, agent.child(d, c, "kind"), "type")
+        let diff = agent.word(d, c, "diff")
+        let name = key + ":" + to_str(i)
+        var k = agent.find_step(m, name)
+        if k < 0 {
+            var tool = "Edit"
+            var family = "edit"
+            if kind == "add" {
+                tool = "Write"
+                family = "write"
+            }
+            agent.thought(mut m)
+            k = agent.add_step(mut m, agent.new_step(family, tool, agent.short(path, r.cwd), name, agent.full(path, r.cwd)))
+        }
+        var fresh = ""
+        var old = ""
+        if kind == "add" {
+            fresh = diff
+            m.steps[k].plus = text.count(diff, "\n")
+        } else {
+            m.steps[k].plus = 0
+            m.steps[k].minus = 0
+            for row in split(diff, "\n") {
+                if starts_with(row, "@@") or starts_with(row, "+++") or starts_with(row, "---") { continue }
+                if starts_with(row, "+") {
+                    m.steps[k].plus += 1
+                    fresh = fresh + slice(row, 1, len(row)) + "\n"
+                } else if starts_with(row, "-") {
+                    m.steps[k].minus += 1
+                    old = old + slice(row, 1, len(row)) + "\n"
+                }
+            }
+        }
+        if done { continue }
+        if r.live.key == name {
+            r.live.body = fresh
+            r.live.old = old
+        } else {
+            agent.whole_live(mut r.live, name, agent.full(path, r.cwd), old, fresh)
+            r.live.edit = kind != "add"
+        }
+    }
+}
+
+// Codex chiede qualcosa.
+fn wants(r: agent.Run, m: mut agent.Reply, d: json.Doc, id: str, method: str, n: i64) {
+    var a = agent.new_ask(id, 1, "")
+    a.key = agent.word(d, n, "itemId")
+    a.more = agent.word(d, n, "reason")
+    if method == "item/commandExecution/requestApproval" {
+        a.tool = "Bash"
+        a.body = command_of(d, n)
+        a.rules = "session"
+    } else if method == "item/fileChange/requestApproval" {
+        a.tool = "Edit"
+        a.key = a.key + ":0"
+        var files = ""
+        for s in m.steps {
+            if not starts_with(s.key, agent.word(d, n, "itemId") + ":") { continue }
+            if files != "" { files = files + "\n" }
+            files = files + s.about
+        }
+        a.body = files
+        a.rules = "session"
+    } else if method == "item/permissions/requestApproval" {
+        a.tool = "permissions"
+        a.given = agent.raw(d, n, "permissions")
+        a.body = a.given
+        a.rules = "session"
+    } else if method == "item/tool/requestUserInput" {
+        a.kind = 2
+        a.questions = claude.questions(d, agent.child(d, n, "questions"))
+    } else if method == "mcpServer/elicitation/request" {
+        a.tool = "elicitation"
+        a.about = agent.word(d, n, "serverName")
+        a.body = agent.word(d, n, "message")
+    } else {
+        agent.say(r, "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":-32601,\"message\":\"not supported here\"}}")
+        return
+    }
+    push(mut m.asks, a)
+}

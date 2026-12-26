@@ -1,0 +1,1803 @@
+// koli studio: un posto per lavorare con gli agenti, scritto in koli.
+//
+// Ogni giro del ciclo legge cosa ha fatto l'utente, ridisegna tutto (`frame`) ed esegue
+// gli ordini che le parti dell'interfaccia hanno lasciato (`obey`). Il disegno, le lettere
+// e i processi li fa il ponte, la libreria `desktop`.
+use env
+use fs
+use json
+use text
+use time
+use "ui.koli"
+use "field.koli"
+use "agent.koli"
+use "engine.koli"
+use "commands.koli"
+use "tools.koli"
+use "chat.koli"
+use "view.koli"
+use "box.koli"
+use "editor.koli"
+use "term.koli"
+use "files.koli"
+use "review.koli"
+use "panel.koli"
+use "browser.koli"
+use "side.koli"
+use "palette.koli"
+use "project.koli"
+use "store.koli"
+use "studio.koli"
+use "guide.koli"
+
+// Ciò che non appartiene a nessuna parte.
+struct App {
+    zoom: f64,
+    // I progetti e quello aperto; -1 finché non si sceglie una cartella.
+    list: [project.Project],
+    here: i64,
+    // Se nella cartella c'è del codice koli.
+    koli: bool,
+    // Il controllo degli errori mentre si scrive: il processo, il file e l'ultima riga.
+    lint: i64,
+    lint_path: str,
+    lint_rest: str,
+    // Da salvare, e quando è cambiato.
+    stale: bool,
+    since: f64,
+    leaving: bool,
+    over: bool,
+    // Dove si è preso il bordo tra conversazione e pannello, e dove comincia il pannello.
+    grab: f64,
+    edge: f64,
+    // La striscia in alto è premuta, e da dove: si sposta la finestra se il puntatore si muove.
+    held: bool,
+    held_x: f64,
+    held_y: f64,
+    // La finestra si è fatta piccola perché un agente sta usando lo schermo.
+    small: bool,
+    // Il turno in cui il codice si è già mostrato da solo: una volta basta.
+    shown: str,
+    // L'ordine viene da un agente: si mostra ciò che chiede senza togliere la tastiera a chi
+    // sta scrivendo.
+    quiet: bool,
+}
+
+fn main() {
+    let saved = store.load()
+    let home = store.folder()
+    var u = ui.new()
+    var c = chat.new()
+    c.tastes = copy(saved.tastes)
+    c.off = copy(saved.off)
+    var talks = copy(saved.talks)
+    var a = App(
+        zoom: saved.zoom, list: copy(saved.projects), here: -1, koli: false, lint: -1, lint_path: "", lint_rest: "",
+        stale: false, since: 0.0, leaving: false, over: false, grab: 0.0, edge: 0.0,
+        held: false, held_x: 0.0, held_y: 0.0, small: false, shown: "", quiet: false
+    )
+    var s = side.new()
+    s.open = saved.side
+    var p = panel.new(home + "/browser")
+    p.wide = saved.panel
+    var b = box.new()
+    var o = studio.new(home)
+    var first = saved.first
+    if first < 0 { first = chat.first_service(c) }
+    if c.services[first].path == "" { first = chat.first_service(c) }
+    // L'accesso completo non si ricorda: si sceglie ogni volta.
+    var mode = saved.mode
+    if mode == "free" { mode = "edit" }
+    var fresh = chat.new_talk("", "", [chat.seat_for(c, first)], mode)
+    var work = project.empty()
+    var tree = files.new("")
+    var v = review.new()
+    var find = palette.new()
+
+    try ui.open_window("koli studio", 1360.0, 860.0)
+    ui.set_zoom(a.zoom)
+    if saved.found and not saved.dark {
+        ui.wear(mut u, ui.light())
+    } else {
+        ui.wear(mut u, ui.dark())
+    }
+    first_project(mut a, saved.here)
+    if a.here >= 0 { enter_project(mut a, mut o, mut work, mut tree, mut fresh, a.here) }
+    u.focus = box.key()
+    let from = time.ticks_ns()
+    var last = 0.0
+    while not a.over {
+        // Quanto si può dormire: niente se qualcosa si muove o c'è da leggere.
+        var nap = 0
+        if not u.moving { nap = min(60000, to_i64(u.again) + 1) }
+        let learning = work.next < len(work.names)
+        if learning { nap = 0 }
+        if a.stale { nap = min(nap, 1500) }
+        let events = try ui.wait_events(nap)
+        u.now = to_f64(time.ticks_ns() - from) / 1000000.0
+        let now = time.now_ms()
+        // Un passo per ogni cosa fatta dall'utente, senza far avanzare le animazioni.
+        u.dt = 0.0
+        for k in 0..len(events) / 5 {
+            if not ui.feed(mut u, events, k) { continue }
+            shortcuts(mut u, p, find, a)
+            frame(mut u, mut c, mut talks, mut fresh, mut p, mut s, mut b, mut a, mut o, mut work, mut tree, mut v, mut find, now)
+            ui.finish(mut u)
+            obey(mut u, mut c, mut talks, mut fresh, mut p, mut s, mut b, mut a, mut o, mut work, mut tree, mut v, mut find, now)
+        }
+        make_room(u, mut s, p)
+        p.web.root = work.root + ""
+        let news = chat.advance(mut c, mut talks, now)
+        for i in 0..len(news.done) { finished(mut c, mut talks, o, news.done[i], news.places[i], now) }
+        if news.code { show_code(mut u, c, talks, mut p, mut a) }
+        let called_by = studio.serve(mut u, mut o, mut c, mut talks, mut p, work, now)
+        let page_moved = browser.read(mut p.web)
+        // Chi chiama riceve subito, senza aspettare il prossimo giro.
+        if called_by or page_moved { u.again = 0.0 }
+        if ui.files_changed() or len(news.done) > 0 { ui.order(mut u, "scan", "", 0) }
+        if len(news.done) > 0 or called_by {
+            // Una risposta finita si salva subito.
+            a.stale = true
+            a.since = u.now
+        }
+        read_lint(mut a, mut p)
+        watch_hands(mut u, mut o, talks, a)
+        obey(mut u, mut c, mut talks, mut fresh, mut p, mut s, mut b, mut a, mut o, mut work, mut tree, mut v, mut find, now)
+        if len(events) == 0 and learning {
+            let more = project.learn(mut work)
+            if more and not u.moving { continue }
+        }
+        // Dopo una lunga attesa la prima immagine non fa un salto.
+        u.dt = min(0.034, (u.now - last) / 1000.0)
+        last = u.now
+        frame(mut u, mut c, mut talks, mut fresh, mut p, mut s, mut b, mut a, mut o, mut work, mut tree, mut v, mut find, now)
+        ui.finish(mut u)
+        ui.set_cursor(u.cursor)
+        try ui.show(u.moving)
+        studio.advance(mut u, mut o, mut c, mut talks, mut p, work, now)
+        if a.stale and u.now - a.since > 1200.0 { save_state(u, c, fresh, talks, p, s, mut a) }
+    }
+    save_state(u, c, fresh, talks, p, s, mut a)
+    for i in 0..len(talks) { chat.shut(mut talks[i]) }
+    for i in 0..len(p.tabs) { term.close(mut p.tabs[i].term) }
+    browser.web_close()
+    studio.forget(o)
+}
+
+// In una finestra stretta la barra laterale si fa da parte quando si apre il pannello.
+fn make_room(u: ui.Ui, s: mut side.Side, p: panel.Panel) {
+    if p.open and s.open and not s.asked and u.w < 1500.0 {
+        s.open = false
+        s.tucked = true
+        s.asked = true
+    }
+    if not p.open {
+        if s.tucked { s.open = true }
+        s.tucked = false
+        s.asked = false
+    }
+}
+
+// ---- I progetti
+
+// La cartella con cui si comincia: quella scritta nel comando o l'ultima. Se non c'è si
+// chiede: la cartella da cui si è aperta l'app non è una risposta.
+fn first_project(a: mut App, last: str) {
+    let args = env.args()
+    if len(args) > 0 {
+        let path = ui.full_path(args[0])
+        if fs.exists(path) {
+            let k = add_project(mut a, path)
+            a.here = k
+            return
+        }
+    }
+    let started = ui.full_path(".")
+    for i in 0..len(a.list) {
+        if a.list[i].path == last and last != started { a.here = i }
+    }
+}
+
+fn add_project(a: mut App, path: str) -> i64 {
+    for i in 0..len(a.list) {
+        if a.list[i].path == path { return i }
+    }
+    push(mut a.list, project.new(path))
+    return len(a.list) - 1
+}
+
+fn enter_project(a: mut App, o: mut studio.Office, work: mut project.Work, tree: mut files.Tree, fresh: mut chat.Talk, k: i64) {
+    a.here = k
+    a.list[k].open = true
+    let path = a.list[k].path
+    fresh.project = path
+    o.homes = []
+    for e in a.list { push(mut o.homes, e.path + "") }
+    if work.root == path { return }
+    work = project.open(path)
+    tree = files.new(path)
+    a.koli = has_koli(work)
+    ui.watch_files(path, project.most())
+}
+
+fn has_koli(work: project.Work) -> bool {
+    for name in work.files {
+        if ends_with(name, ".koli") { return true }
+    }
+    return false
+}
+
+// Toglie la cartella `k` dalla lista; ciò che c'è dentro e le conversazioni restano.
+fn forget_project(a: mut App, k: i64) {
+    var out: [project.Project] = []
+    for i in 0..len(a.list) {
+        if i != k { push(mut out, a.list[i]) }
+    }
+    a.list = out
+    if a.here == k {
+        a.here = -1
+    } else if a.here > k {
+        a.here -= 1
+    }
+}
+
+// ---- La tastiera di tutta l'app
+
+fn shortcuts(u: mut ui.Ui, p: panel.Panel, find: palette.Palette, a: App) {
+    let k = u.key
+    if k == 0 or a.small { return }
+    let ctrl = u.mods == 2
+    let both = u.mods == 3
+    var name = ""
+    // In un terminale le lettere con Ctrl vanno alla shell, tranne quella della ricerca.
+    var shell = false
+    if p.open and p.now >= 0 { shell = (p.tabs[p.now].kind == 2 or p.tabs[p.now].kind == 6) and u.focus == p.tabs[p.now].key }
+    if k == 24 { name = "fullscreen" }
+    if k == 18 { name = "run-now" }
+    if ctrl and (k == '+' or k == '=') { name = "bigger" }
+    if ctrl and k == '-' { name = "smaller" }
+    if ctrl and k == '0' { name = "same-size" }
+    if ctrl and k == 5 { name = "next-tab" }
+    if both and k == 5 { name = "last-tab" }
+    if ctrl and k == 'K' { name = "palette" }
+    if ctrl and (k == 'J' or k == '`') { name = "term" }
+    if both and k == '`' { name = "term-new" }
+    if both and k == 'B' { name = "panel" }
+    if both and k == 'P' { name = "commands" }
+    if both and k == 'M' { name = "full" }
+    if both and k == 'O' { name = "browser" }
+    if ctrl and not shell and name == "" {
+        name = match k {
+            'P' => "palette"
+            'N' => "new"
+            'O' => "add-project"
+            'B' => "side"
+            'G' => "review-open"
+            'W' => "close-now"
+            'T' => "start-tab"
+            'S' => "save"
+            'F' => "search"
+            'L' => "write"
+            else => ""
+        }
+    }
+    if name == "" { return }
+    // Con la ricerca aperta valgono solo i tasti che la riguardano.
+    if find.open and name != "palette" and name != "commands" { return }
+    u.key = 0
+    ui.order(mut u, name, "", 0)
+}
+
+// ---- Un'immagine
+
+fn frame(u: mut ui.Ui, c: mut chat.Chats, talks: mut [chat.Talk], fresh: mut chat.Talk, p: mut panel.Panel, s: mut side.Side, b: mut box.Box, a: mut App, o: mut studio.Office, work: mut project.Work, tree: mut files.Tree, v: mut review.View, find: mut palette.Palette, now: i64) {
+    ui.start(mut u)
+    if a.small {
+        strip(mut u, o, c, talks)
+        return
+    }
+    if u.wheel != 0.0 and u.mods == 2 {
+        if u.wheel > 0.0 {
+            ui.order(mut u, "bigger", "", 0)
+        } else {
+            ui.order(mut u, "smaller", "", 0)
+        }
+        u.wheel = 0.0
+    }
+    edges(mut u)
+    let top = 44.0
+    let gap = 8.0
+    // La barra laterale scorre fuori a sinistra.
+    var side_to = 0.0
+    if s.open and u.w > 620.0 and len(a.list) > 0 { side_to = side.wide() }
+    let side_w = ui.ease(mut u, 7100001, side_to, 17.0)
+    let room = u.w - side_w - gap
+    // Il pannello entra da destra: dentro ha già la misura finale.
+    let least = min(360.0, room)
+    var panel_to = 0.0
+    var inner = min(max(least, room * p.wide), max(least, room - 400.0))
+    if p.full { inner = room }
+    if p.open { panel_to = inner + gap }
+    if p.full and p.open { panel_to = u.w - side_w }
+    if u.active == 7100010 { ui.set_value(mut u, 7100002, panel_to) }
+    let shown = ui.ease(mut u, 7100002, panel_to, 17.0)
+    let chat_w = u.w - side_w - shown
+    let h = u.h - top
+    a.edge = u.w - shown
+
+    if find.open { u.focus = 8000000 }
+    if side_w > 1.0 {
+        ui.enter(mut u, 0.0, top, side_w, h)
+        let here = a.here
+        side.show(mut u, mut s, mut c, talks, mut a.list, here, side_w - side.wide(), top, h, now)
+        ui.leave(mut u)
+    }
+    if chat_w > 80.0 {
+        ui.enter(mut u, side_w, top, chat_w, h)
+        if c.now < 0 and a.here < 0 {
+            stage(mut u, c, mut fresh, a, side_w, top, chat_w, h)
+        } else {
+            var names: [str] = []
+            for e in a.list { push(mut names, e.name) }
+            var sent = false
+            let k = c.now
+            let here = a.here
+            let koli = a.koli
+            if k < 0 {
+                sent = talk_area(mut u, mut c, mut fresh, mut b, work.files, names, here, koli, side_w, top, chat_w, h, now)
+            } else {
+                sent = talk_area(mut u, mut c, mut talks[k], mut b, work.files, names, here, koli, side_w, top, chat_w, h, now)
+            }
+            if sent { ui.order(mut u, "send", "", 0) }
+        }
+        ui.leave(mut u)
+    }
+    if shown > 1.0 {
+        let x = u.w - shown
+        let tall = h - gap
+        if p.open and not p.full { divider(mut u, mut p, mut a, x - gap, top, gap, tall, room) }
+        ui.rect(x, top, inner, tall, 14.0, u.t.card)
+        ui.enter(mut u, x, top, inner, tall)
+        if c.now < 0 {
+            panel.show(mut u, mut p, mut tree, mut v, mut work, fresh, x, top, inner, tall)
+        } else {
+            panel.show(mut u, mut p, mut tree, mut v, mut work, talks[c.now], x, top, inner, tall)
+        }
+        ui.leave(mut u)
+        ui.corners(x, top, inner, tall, 14.0, u.t.frame)
+    }
+    if c.now < 0 {
+        bar(mut u, c, fresh, p, s, work, a, side_w)
+    } else {
+        bar(mut u, c, talks[c.now], p, s, work, a, side_w)
+    }
+    palette.show(mut u, mut find, work.files, talks, work.root)
+    if a.leaving { leave(mut u, mut a) }
+    // Ciò che resta della striscia in alto sposta la finestra, e due colpi la ingrandiscono.
+    if u.pressed and u.my < top and u.top == 0 and u.active == 0 {
+        u.pressed = false
+        if u.clicks == 2 {
+            ui.toggle_maximized()
+        } else {
+            a.held = true
+            a.held_x = u.mx
+            a.held_y = u.my
+        }
+    }
+    if a.held and not u.down { a.held = false }
+    if a.held and abs(u.mx - a.held_x) + abs(u.my - a.held_y) > 3.0 {
+        a.held = false
+        u.down = false
+        ui.drag_window()
+    }
+    // Premere dove non c'è niente toglie la tastiera a chi l'aveva.
+    if u.pressed and u.top == 0 { u.focus = 0 }
+}
+
+// Un numero per una conversazione, che resta lo stesso anche se cambia posto nella lista.
+fn seed_of(t: chat.Talk) -> i64 {
+    var n = 7
+    for i in 0..len(t.id) { n = (n * 31 + t.id[i]) % 9973 }
+    return n
+}
+
+// La conversazione: ciò che si è detto e sotto la casella. In una nuova la casella sta al
+// centro; quando si manda il primo messaggio scende al suo posto. Ritorna true se si manda.
+fn talk_area(u: mut ui.Ui, c: mut chat.Chats, t: mut chat.Talk, b: mut box.Box, names: [str], projects: [str], here: i64, koli: bool, x: f64, y: f64, w: f64, h: f64, now: i64) -> bool {
+    let fresh = c.now < 0
+    let wide = min(view.column() + 36.0, w - 40.0)
+    let left = x + (w - wide) / 2.0
+    box.learn(mut b, c, t, koli)
+    let high = box.high(mut t, wide)
+    let low = y + h - 20.0
+    var up = 0.0
+    if fresh { up = max(0.0, h * 0.52 - high * 0.62 - 20.0) }
+    let lift = ui.ease_from(mut u, 7100020, up, up, 13.0)
+    let bottom = low - lift
+    if fresh {
+        // Di chi è la risposta: si sceglie toccando un logo.
+        logos(mut u, c, mut t, x + w / 2.0, bottom - high - 92.0)
+    } else {
+        let above = box.above(b, t, false)
+        view.show(mut u, c, mut t, seed_of(t), x, y, w, low - high - above - 8.0 - y, now)
+    }
+    let sent = box.show(mut u, mut b, mut c, mut t, left, bottom, wide, names, projects, here)
+    // Maiusc+Tab cambia i permessi, Esc ferma chi lavora: come nel terminale.
+    if u.focus == box.key() {
+        if ui.hit(mut u, 5, 1) {
+            let all = box.modes()
+            let at = index_of(all, t.mode) else 0
+            t.mode = all[(at + 1) % len(all)] + ""
+        }
+        let free = u.menu == 0 and chat.working(t)
+        if free {
+            if ui.hit(mut u, 2, 0) { ui.order(mut u, "halt", "", 0) }
+        }
+    }
+    return sent
+}
+
+// I tre servizi: quello acceso è chi risponde. Con Ctrl se ne accende un secondo.
+fn logos(u: mut ui.Ui, c: chat.Chats, t: mut chat.Talk, x: f64, y: f64) {
+    let gap = 62.0
+    for i in 0..3 {
+        let k = 7510000 + i
+        let cx = x + (to_f64(i) - 1.0) * gap
+        var on = false
+        for q in t.seats {
+            if q.who == i { on = true }
+        }
+        if ui.press(mut u, k, cx - 26.0, y - 26.0, 52.0, 52.0) {
+            if u.mods == 2 and len(t.seats) == 1 and not on {
+                chat.pair_up(c, mut t, i)
+            } else if on and len(t.seats) == 2 {
+                // Toccarne uno dei due lo toglie: resta l'altro.
+                if t.seats[0].who == i {
+                    swap(mut t.seats, 0, 1)
+                    swap(mut t.runs, 0, 1)
+                }
+                chat.split_up(mut t)
+            } else if not on {
+                chat.split_up(mut t)
+                chat.choose(c, mut t, 0, i)
+            }
+        }
+        let here = ui.over(u, k, cx - 26.0, y - 26.0, 52.0, 52.0)
+        ui.glow(mut u, k, cx - 26.0, y - 26.0, 52.0, 52.0, 16.0, here)
+        let lit = ui.ease_from(mut u, k + 100, ui.flag(on), ui.flag(on), 16.0)
+        let near = ui.ease_from(mut u, k + 200, 0.0, ui.flag(here), 18.0)
+        let quiet = ui.mix(u.t.frame, u.t.ink, 0.20 + 0.14 * near)
+        ui.icon(c.services[i].logo, cx, y, 27.0 + 5.0 * lit, ui.mix(quiet, u.t.ink, lit))
+    }
+}
+
+// Senza una cartella non si comincia: gli agenti lavorano davvero sui file.
+fn stage(u: mut ui.Ui, c: chat.Chats, t: mut chat.Talk, a: App, x: f64, y: f64, w: f64, h: f64) {
+    let k = 7500000
+    let wide = min(420.0, w - 60.0)
+    let n = min(6, len(a.list))
+    let tall = 46.0
+    let gap = 6.0
+    let size = 150.0 + to_f64(n + 1) * (tall + gap)
+    let left = x + (w - wide) / 2.0
+    var at = y + max(20.0, (h - size) / 2.0 - 24.0)
+    logos(mut u, c, mut t, x + w / 2.0, at + 26.0)
+    at += 100.0
+    let ask = "In quale cartella si lavora?"
+    ui.write(ask, x + (w - ui.text_width(ask, 1, 17.0)) / 2.0, at, 1, 17.0, u.t.ink)
+    at += 34.0
+    for i in 0..n + 1 {
+        let key = k + 10 + i * 4
+        let middle = at + tall / 2.0
+        let here = ui.over(u, key, left, at, wide, tall) or ui.over(u, key + 1, left, at, wide, tall)
+        ui.rect(left, at, wide, tall, 15.0, ui.alpha(u.t.ink, 0.05))
+        ui.glow(mut u, key, left, at, wide, tall, 15.0, here)
+        if i == n {
+            if ui.press(mut u, key, left, at, wide, tall) { ui.order(mut u, "add-project", "", 0) }
+            ui.icon("folder-new", left + 24.0, middle, 18.0, u.t.ink)
+            ui.write("Scegli una cartella", left + 46.0, middle, 0, 13.5, u.t.ink)
+            continue
+        }
+        if here and ui.press(mut u, key + 1, left + wide - 36.0, middle - 13.0, 26.0, 26.0) { ui.order(mut u, "forget", "", i) }
+        if ui.press(mut u, key, left, at, wide - 40.0, tall) { ui.order(mut u, "project", "", i) }
+        ui.icon("folder", left + 24.0, middle, 18.0, u.t.soft)
+        let name = a.list[i].name
+        let long = min(ui.text_width(name, 0, 13.5), wide * 0.5)
+        let back = ui.cover(u.t.frame, ui.alpha(u.t.ink, 0.05))
+        ui.line_of(name, left + 46.0, middle, long + 1.0, 0, 13.5, u.t.ink, back)
+        ui.line_of(homely(a.list[i].path), left + 58.0 + long, middle, wide - long - 104.0, 0, 12.0, u.t.faint, back)
+        if here { ui.icon("close", left + wide - 23.0, middle, 14.0, u.t.soft) }
+        at += tall + gap
+    }
+}
+
+// Un percorso come lo si scrive in un terminale: la cartella personale è `~`.
+fn homely(path: str) -> str {
+    return agent.short(path, "?")
+}
+
+// I bordi della finestra, che non ha una cornice sua.
+fn edges(u: mut ui.Ui) {
+    if ui.is_maximized() or u.active != 0 or u.mx < -500.0 { return }
+    let near = 5.0
+    let l = u.mx < near
+    let r = u.mx >= u.w - near
+    let t = u.my < near
+    let b = u.my >= u.h - near
+    var edge = 0
+    if t { edge = 1 }
+    if b { edge = 5 }
+    if r { edge = 3 }
+    if l { edge = 7 }
+    if t and r { edge = 2 }
+    if b and r { edge = 4 }
+    if b and l { edge = 6 }
+    if t and l { edge = 8 }
+    if edge == 0 { return }
+    if u.pressed {
+        u.pressed = false
+        u.down = false
+        ui.drag_edge(edge)
+    }
+    u.top = 1000
+    u.cursor = match edge {
+        1, 5 => 4
+        3, 7 => 3
+        2, 6 => 6
+        else => 5
+    }
+}
+
+// Il bordo tra la conversazione e il pannello, da trascinare.
+fn divider(u: mut ui.Ui, p: mut panel.Panel, a: mut App, x: f64, y: f64, w: f64, h: f64, room: f64) {
+    let k = 7100010
+    let here = ui.over(u, k, x - 2.0, y, w + 4.0, h)
+    if here { u.cursor = 3 }
+    if here and u.pressed { a.grab = u.mx - x }
+    if ui.drag(mut u, k, x - 2.0, y, w + 4.0, h) {
+        u.cursor = 3
+        p.wide = min(0.9, max(0.1, (u.w - 8.0 - (u.mx - a.grab + w)) / room))
+        a.stale = true
+        a.since = u.now
+    }
+    let lit = ui.ease_from(mut u, k + 1, 0.0, ui.flag(here), 16.0)
+    if lit > 0.01 { ui.rect(x + w / 2.0 - 1.5, y + h / 2.0 - 22.0, 3.0, 44.0, 1.5, ui.alpha(u.t.ink, 0.30 * lit)) }
+}
+
+// La striscia in alto: a sinistra le azioni e il titolo, a destra le parti dello studio e i
+// pulsanti della finestra.
+fn bar(u: mut ui.Ui, c: chat.Chats, t: chat.Talk, p: panel.Panel, s: side.Side, work: project.Work, a: App, left: f64) {
+    let k = 7200000
+    let y = 22.0
+    if ui.button_sized(mut u, k, "sidebar", 27.0, y, 28.0, 18.0, u.t.soft) { ui.order(mut u, "side", "", 0) }
+    if ui.button_sized(mut u, k + 1, "new", 61.0, y, 28.0, 18.0, u.t.soft) { ui.order(mut u, "new", "", 0) }
+    if ui.button_sized(mut u, k + 2, "search", 95.0, y, 28.0, 18.0, u.t.soft) { ui.order(mut u, "palette", "", 0) }
+    let right = u.w - 22.0
+    let out = ui.over(u, k + 5, right - 14.0, y - 14.0, 28.0, 28.0)
+    if out { ui.rect(right - 14.0, y - 14.0, 28.0, 28.0, 8.0, ui.alpha(u.t.bad, 0.9)) }
+    var tone = u.t.soft
+    if out { tone = ui.hex("#ffffff") }
+    if ui.press(mut u, k + 5, right - 14.0, y - 14.0, 28.0, 28.0) { ui.order(mut u, "quit", "", 0) }
+    ui.icon("close", right, y, 17.0, tone)
+    var size = "max"
+    if ui.is_maximized() { size = "restore" }
+    if ui.button_sized(mut u, k + 6, size, right - 34.0, y, 28.0, 14.0, u.t.soft) { ui.toggle_maximized() }
+    if ui.button_sized(mut u, k + 7, "min", right - 68.0, y, 28.0, 17.0, u.t.soft) { ui.minimize() }
+    var at = right - 114.0
+    if ui.button_sized(mut u, k + 8, "panel", at, y, 28.0, 18.0, lit_by(u, p.open)) { ui.order(mut u, "panel", "", 0) }
+    // Dove si è adesso, tra le parti a destra.
+    var kind = 0
+    if p.open and p.now >= 0 { kind = p.tabs[p.now].kind }
+    if a.here >= 0 and u.w > 700.0 {
+        at -= 34.0
+        if ui.button_sized(mut u, k + 9, "terminal", at, y, 28.0, 18.0, lit_by(u, kind == 2)) { ui.order(mut u, "term", "", 0) }
+        at -= 34.0
+        if ui.button_sized(mut u, k + 10, "globe", at, y, 28.0, 18.0, lit_by(u, kind == 6)) { ui.order(mut u, "browser", "", 0) }
+        at -= 34.0
+        if ui.button_sized(mut u, k + 11, "review", at, y, 28.0, 18.0, lit_by(u, kind == 3)) { ui.order(mut u, "review-open", "", 0) }
+        if work.plus + work.minus > 0 {
+            let plus = "+" + few(work.plus)
+            let minus = "−" + few(work.minus)
+            let wide = ui.text_width(plus, 0, 12.0) + 5.0 + ui.text_width(minus, 0, 12.0)
+            ui.write(plus, at - 18.0 - wide, y, 0, 12.0, u.t.good)
+            ui.write(minus, at - 18.0 - ui.text_width(minus, 0, 12.0), y, 0, 12.0, u.t.bad)
+            at -= wide + 8.0
+        }
+        at -= 26.0
+        open_in(mut u, c, t, a, at, y)
+        at -= 66.0
+    } else {
+        at -= 20.0
+    }
+    // La cartella e il titolo della conversazione aperta.
+    let from = max(left + 18.0, 128.0)
+    let room = at - 20.0 - from
+    if c.now < 0 or room < 80.0 { return }
+    let name = project.name_of(t.project)
+    let wide = min(ui.text_width(name, 0, 13.0), room * 0.4)
+    ui.line_of(name, from, y, wide + 1.0, 0, 13.0, u.t.faint, u.t.frame)
+    ui.icon("right", from + wide + 12.0, y, 14.0, u.t.faint)
+    ui.line_of(t.title, from + wide + 24.0, y, room - wide - 24.0, 0, 13.0, u.t.soft, u.t.frame)
+}
+
+fn lit_by(u: ui.Ui, on: bool) -> i64 {
+    if on { return u.t.ink }
+    return u.t.soft
+}
+
+// Un numero in poco spazio: 1200 è 1k.
+fn few(n: i64) -> str {
+    if n < 1000 { return to_str(n) }
+    return to_str(n / 1000) + "k"
+}
+
+// Il logo apre l'agente vero in un terminale, nella cartella di adesso; la freccia accanto
+// fa scegliere un'altra cartella. `right` è il bordo destro.
+fn open_in(u: mut ui.Ui, c: chat.Chats, t: chat.Talk, a: App, right: f64, y: f64) {
+    let k = 7820000
+    let w = 58.0
+    let x = right - w
+    let logo = c.services[t.seats[0].who].logo
+    let on_logo = ui.over(u, k + 1, x, y - 14.0, 32.0, 28.0)
+    let on_arrow = ui.over(u, k + 2, x + 32.0, y - 14.0, 26.0, 28.0) or u.menu == k
+    ui.rect(x, y - 14.0, w, 28.0, 9.0, u.t.raised)
+    if ui.press(mut u, k + 1, x, y - 14.0, 32.0, 28.0) { ui.order(mut u, "cli", "", 0) }
+    if ui.press(mut u, k + 2, x + 32.0, y - 14.0, 26.0, 28.0) { ui.toggle_menu(mut u, k) }
+    ui.glow(mut u, k + 1, x, y - 14.0, 32.0, 28.0, 9.0, on_logo)
+    ui.glow(mut u, k + 2, x + 32.0, y - 14.0, 26.0, 28.0, 9.0, on_arrow)
+    ui.icon(logo, x + 16.0, y, 16.0, u.t.ink)
+    ui.icon("down", x + 45.0, y, 16.0, u.t.soft)
+    open_menu(mut u, logo, a, right, y + 20.0)
+}
+
+fn open_menu(u: mut ui.Ui, logo: str, a: App, right: f64, y: f64) {
+    let k = 7820000
+    if u.menu != k {
+        ui.set_value(mut u, k, 0.0)
+        return
+    }
+    let n = min(7, len(a.list))
+    let w = 300.0
+    let tall = 36.0
+    let h = to_f64(n + 1) * tall + 12.0
+    let x = right - w
+    let born = ui.ease_from(mut u, k, 0.0, 1.0, 24.0)
+    let top = y - (1.0 - born) * 8.0
+    ui.raise(mut u, x, y, w, h)
+    if ui.hit(mut u, 2, 0) { u.menu = 0 }
+    ui.dim(born)
+    ui.sheet(u, x, top, w, h, 16.0)
+    for i in 0..n + 1 {
+        let key = k + 10 + i * 4
+        let y0 = top + 6.0 + to_f64(i) * tall
+        let middle = y0 + tall / 2.0
+        let here = ui.over(u, key, x + 6.0, y0, w - 12.0, tall) or ui.over(u, key + 1, x + 6.0, y0, w - 12.0, tall)
+        ui.glow(mut u, key, x + 6.0, y0, w - 12.0, tall, 10.0, here)
+        if i == n {
+            if ui.press(mut u, key, x + 6.0, y0, w - 12.0, tall) {
+                u.menu = 0
+                ui.order(mut u, "cli-pick", "", 0)
+            }
+            ui.icon("folder", x + 26.0, middle, 17.0, u.t.soft)
+            ui.write("Scegli una cartella", x + 46.0, middle, 0, 13.0, u.t.ink)
+            continue
+        }
+        if here and ui.press(mut u, key + 1, x + w - 36.0, middle - 12.0, 24.0, 24.0) { ui.order(mut u, "forget", "", i) }
+        if ui.press(mut u, key, x + 6.0, y0, w - 44.0, tall) {
+            u.menu = 0
+            ui.order(mut u, "cli-in", "", i)
+        }
+        ui.icon(logo, x + 26.0, middle, 16.0, u.t.ink)
+        ui.line_of(homely(a.list[i].path), x + 46.0, middle, w - 90.0, 0, 13.0, u.t.ink, u.t.float)
+        if here { ui.icon("close", x + w - 24.0, middle, 14.0, u.t.soft) }
+    }
+    ui.undim()
+    ui.lower(mut u)
+}
+
+// Uscire con file non salvati.
+fn leave(u: mut ui.Ui, a: mut App) {
+    let k = 7400000
+    ui.rect(0.0, 0.0, u.w, u.h, 0.0, ui.alpha(0, 0.35))
+    let w = 220.0
+    let chosen = ui.list(mut u, k, (u.w - w) / 2.0, u.h * 0.36, w, false, ["save", "delete"], ["Salva tutto ed esci", "Esci senza salvare"], [], -1)
+    if chosen == 0 { ui.order(mut u, "save-and-quit", "", 0) }
+    if chosen == 1 { ui.order(mut u, "quit-now", "", 0) }
+    if chosen < 0 and u.menu != k { a.leaving = false }
+}
+
+// La finestra piccola in cima allo schermo, mentre un agente lo usa: chi è, cosa fa, e il
+// pulsante per fermarlo. Qui non c'è altro da premere, nemmeno per sbaglio.
+fn strip(u: mut ui.Ui, o: studio.Office, c: chat.Chats, talks: [chat.Talk]) {
+    let k = 7600000
+    let y = u.h / 2.0
+    let at = chat.find_talk(talks, o.hands)
+    var logo = "claude"
+    if at >= 0 { logo = c.services[talks[at].seats[0].who].logo + "" }
+    ui.icon(logo, 26.0, y, 18.0, u.t.ink)
+    ui.busy(u, 54.0, y)
+    let look = match o.doing {
+        "screen_click", "screen_move", "screen_drag" => "click"
+        "screen_scroll" => "mouse"
+        "screen_type", "screen_key" => "keyboard"
+        else => "eye"
+    }
+    ui.icon(look, 82.0, y, 17.0, u.t.soft)
+    if ui.round_button(mut u, k, "stop", u.w - 26.0, y, 14.0, u.t.ink, u.t.frame) { ui.order(mut u, "hands-off", "", 0) }
+    u.again = min(u.again, 40.0)
+    if u.pressed {
+        u.pressed = false
+        u.down = false
+        ui.drag_window()
+    }
+}
+
+// Quando un agente ha finito con lo schermo la finestra torna grande; Esc glielo toglie.
+fn watch_hands(u: mut ui.Ui, o: mut studio.Office, talks: [chat.Talk], a: App) {
+    if not a.small and o.hands == "" { return }
+    if studio.escaped(u, o) {
+        ui.order(mut u, "hands-off", "", 0)
+        return
+    }
+    let k = chat.find_talk(talks, o.hands)
+    var over_now = k < 0 or u.now - o.touched > 60000.0
+    if k >= 0 {
+        if not chat.working(talks[k]) { over_now = true }
+        // Una domanda si vede solo nella finestra grande.
+        if chat.asking(talks[k]) { over_now = true }
+    }
+    if not over_now { return }
+    o.hands = ""
+    if a.small { ui.order(mut u, "small", "", 0) }
+}
+
+// ---- Gli ordini
+
+fn obey(u: mut ui.Ui, c: mut chat.Chats, talks: mut [chat.Talk], fresh: mut chat.Talk, p: mut panel.Panel, s: mut side.Side, b: mut box.Box, a: mut App, o: mut studio.Office, work: mut project.Work, tree: mut files.Tree, v: mut review.View, find: mut palette.Palette, now: i64) {
+    while len(u.orders) > 0 {
+        let all = copy(u.orders)
+        u.orders = []
+        for e in all {
+            if e.name != "scan" and e.name != "palette" and e.name != "small" {
+                a.stale = true
+                a.since = u.now
+            }
+            a.quiet = starts_with(e.name, "peek:")
+            let had = u.focus
+            let name = text.strip_prefix(e.name, "peek:") else e.name + ""
+            do_one(mut u, mut c, mut talks, mut fresh, mut p, mut s, mut b, mut a, mut o, mut work, mut tree, mut v, mut find, name, e.about, e.n, now)
+            if a.quiet { u.focus = had }
+        }
+    }
+}
+
+// Un ordine: prima chi parla con gli agenti, poi i pannelli, poi il resto.
+fn do_one(u: mut ui.Ui, c: mut chat.Chats, talks: mut [chat.Talk], fresh: mut chat.Talk, p: mut panel.Panel, s: mut side.Side, b: mut box.Box, a: mut App, o: mut studio.Office, work: mut project.Work, tree: mut files.Tree, v: mut review.View, find: mut palette.Palette, name: str, about: str, n: i64, now: i64) {
+    if talking(mut u, mut c, mut talks, mut fresh, mut p, mut b, mut a, mut o, work, name, about, n, now) { return }
+    if showing(mut u, c, talks, fresh, mut p, mut s, mut a, mut work, mut v, name, about, n) { return }
+    if moving(mut u, mut c, mut talks, mut fresh, mut p, mut a, mut o, mut work, mut tree, name, about, n, now) { return }
+    if name == "write" {
+        u.focus = box.key()
+    } else if name == "palette" {
+        palette.start(mut u, mut find, "")
+    } else if name == "commands" {
+        palette.start(mut u, mut find, ">")
+    } else if name == "scan" or name == "focus" {
+        rescan(mut p, mut work, mut tree)
+        a.koli = has_koli(work)
+    } else if name == "accept" {
+        project.accept(mut work, n)
+    } else if name == "accept-all" {
+        for one in copy(work.changes) { project.accept(mut work, one.k) }
+    } else if name == "revert" {
+        let done = project.revert(mut work, n)
+        if done { rescan(mut p, mut work, mut tree) }
+    } else if name == "revert-all" {
+        for one in copy(work.changes) {
+            let done = project.revert(mut work, one.k)
+            if not done { continue }
+        }
+        rescan(mut p, mut work, mut tree)
+    } else if name == "theme" {
+        if u.t.dark {
+            ui.wear(mut u, ui.light())
+        } else {
+            ui.wear(mut u, ui.dark())
+        }
+    } else if name == "bigger" or name == "smaller" or name == "same-size" {
+        if name == "bigger" { a.zoom = min(2.0, a.zoom + 0.1) }
+        if name == "smaller" { a.zoom = max(0.6, a.zoom - 0.1) }
+        if name == "same-size" { a.zoom = 1.0 }
+        ui.set_zoom(a.zoom)
+    } else if name == "fullscreen" {
+        ui.toggle_fullscreen()
+    } else if name == "small" {
+        a.small = n == 1
+        u.menu = 0
+        find.open = false
+        ui.window_small(a.small, 176.0, 48.0)
+    } else if name == "hands-off" {
+        // Chi stava usando lo schermo si ferma del tutto.
+        let k = chat.find_talk(talks, o.hands)
+        studio.let_go(mut o, mut talks)
+        if k >= 0 { stop(mut talks[k]) }
+        if a.small { ui.order(mut u, "small", "", 0) }
+    } else if name == "quit" {
+        if panel.unsaved(p) > 0 and not a.leaving {
+            if a.small { ui.order(mut u, "small", "", 0) }
+            a.leaving = true
+            u.menu = 7400000
+            u.pick = -1
+        } else {
+            a.over = true
+        }
+    } else if name == "save-and-quit" {
+        var fine = true
+        for i in 0..len(p.tabs) {
+            if p.tabs[i].kind != 1 or not editor.dirty(p.tabs[i].doc) { continue }
+            if not panel.save(mut p, i) { fine = false }
+        }
+        a.leaving = false
+        if fine { a.over = true }
+    } else if name == "quit-now" {
+        a.over = true
+    }
+}
+
+// Gli ordini per gli agenti. Ritorna true se era uno di questi.
+fn talking(u: mut ui.Ui, c: mut chat.Chats, talks: mut [chat.Talk], fresh: mut chat.Talk, p: mut panel.Panel, b: mut box.Box, a: mut App, o: mut studio.Office, work: project.Work, name: str, about: str, n: i64, now: i64) -> bool {
+    if name == "send" {
+        send(mut u, mut c, mut talks, mut fresh, mut p, mut b, mut a, mut o, work, now)
+    } else if name == "again" {
+        again(mut c, mut talks, o, now)
+    } else if name == "yes" or name == "always" or name == "no" {
+        if c.now >= 0 {
+            var how = 0
+            if name == "yes" { how = 1 }
+            if name == "always" { how = 2 }
+            decide(mut o, mut talks[c.now], n / 100, n % 100, how, "")
+        }
+    } else if name == "halt" {
+        if c.now >= 0 { stop(mut talks[c.now]) }
+    } else if name == "attach" {
+        for path in ui.pick_files() { pin_to(c, mut talks, mut fresh, ui.full_path(path)) }
+        u.focus = box.key()
+    } else if name == "paste" {
+        let dir = store.folder() + "/pasted"
+        fs.make_dir(dir) else return true
+        let path = dir + "/" + to_str(now) + ".png"
+        if ui.clipboard_picture(path) { pin_to(c, mut talks, mut fresh, path) }
+    } else if name == "install" {
+        panel.open_term(mut u, mut p, folder_now(c, talks, fresh), about)
+    } else if name == "login" {
+        let line = match n {
+            1 => " login"
+            2 => ""
+            else => " auth login"
+        }
+        panel.open_term(mut u, mut p, folder_now(c, talks, fresh), program(c, n) + line)
+    } else if name == "cli" {
+        if c.now >= 0 {
+            in_terminal(mut u, c, mut talks[c.now], mut p, "")
+        } else if fresh.project != "" {
+            in_terminal(mut u, c, mut fresh, mut p, "")
+        }
+    } else if name == "remove-talk" {
+        chat.remove(mut c, mut talks, n)
+    } else {
+        return false
+    }
+    return true
+}
+
+fn folder_now(c: chat.Chats, talks: [chat.Talk], fresh: chat.Talk) -> str {
+    if c.now >= 0 { return talks[c.now].project + "" }
+    if fresh.project != "" { return fresh.project + "" }
+    for name in ["HOME", "USERPROFILE"] {
+        if let home = env.env_var(name) { return ui.full_path(home) }
+    }
+    return ui.full_path(".")
+}
+
+fn pin_to(c: chat.Chats, talks: mut [chat.Talk], fresh: mut chat.Talk, path: str) {
+    let one = chat.pin(path)
+    if c.now >= 0 {
+        push(mut talks[c.now].pins, one)
+    } else {
+        push(mut fresh.pins, one)
+    }
+}
+
+// Gli ordini per ciò che sta a destra. Ritorna true se era uno di questi.
+fn showing(u: mut ui.Ui, c: chat.Chats, talks: [chat.Talk], fresh: chat.Talk, p: mut panel.Panel, s: mut side.Side, a: mut App, work: mut project.Work, v: mut review.View, name: str, about: str, n: i64) -> bool {
+    if name == "open" {
+        panel.open_file(mut u, mut p, about, n)
+        start_lint(mut a, p, about)
+    } else if name == "link" {
+        follow(mut u, about, work.root)
+    } else if name == "open-changed" {
+        ui.order(mut u, "open", work.root + "/" + about, 0)
+    } else if name == "review" {
+        panel.open_review(mut u, mut p)
+        v.seek = panel.inside(work.root, about)
+        ui.order(mut u, "scan", "", 0)
+    } else if name == "review-open" {
+        if p.open and p.now >= 0 and not a.quiet {
+            if p.tabs[p.now].kind == 3 {
+                toggle_panel(mut u, mut p)
+                return true
+            }
+        }
+        panel.open_review(mut u, mut p)
+        ui.order(mut u, "scan", "", 0)
+    } else if name == "files" {
+        show_files(mut u, mut p, work)
+    } else if name == "term" {
+        toggle_term(mut u, mut p, folder_now(c, talks, fresh))
+    } else if name == "term-new" {
+        panel.open_term(mut u, mut p, folder_now(c, talks, fresh), "")
+    } else if name == "term-show" {
+        if not find_term(mut u, mut p) { panel.open_term(mut u, mut p, folder_now(c, talks, fresh), "") }
+    } else if name == "term-run" {
+        let cut = index_of(about, "\n") else 0
+        panel.open_term(mut u, mut p, slice(about, 0, cut), slice(about, cut + 1, len(about)))
+    } else if name == "live" {
+        panel.open_one(mut u, mut p, 5)
+    } else if name == "browser" {
+        if p.open and p.now >= 0 and not a.quiet {
+            if p.tabs[p.now].kind == 6 {
+                toggle_panel(mut u, mut p)
+                return true
+            }
+        }
+        panel.open_one(mut u, mut p, 6)
+        if p.web.state == 0 and not a.quiet {
+            // La prima volta si apre la pagina del progetto, se c'è; se no la tastiera va
+            // all'indirizzo.
+            if (index_of(work.files, "index.html") else -1) >= 0 {
+                browser.open(mut p.web, "index.html")
+            } else if p.now >= 0 {
+                u.focus = p.tabs[p.now].key + 1
+            }
+        }
+    } else if name == "page" {
+        // Una pagina appena fatta, nel browser qui accanto.
+        panel.open_one(mut u, mut p, 6)
+        browser.open(mut p.web, about)
+    } else if name == "zoom" {
+        panel.open_picture(mut u, mut p, n)
+    } else if name == "start-tab" {
+        panel.open_start(mut p)
+    } else if name == "close-tab" {
+        panel.close(mut u, mut p, n, false)
+    } else if name == "close-now" {
+        let at = p.now
+        if p.open { panel.close(mut u, mut p, at, false) }
+    } else if name == "next-tab" or name == "last-tab" {
+        let many = len(p.tabs)
+        if many > 0 {
+            var step = 1
+            if name == "last-tab" { step = many - 1 }
+            let to = (p.now + step) % many
+            panel.go(mut u, mut p, to)
+        }
+    } else if name == "panel" {
+        toggle_panel(mut u, mut p)
+    } else if name == "panel-close" {
+        p.open = false
+        p.full = false
+    } else if name == "full" {
+        if len(p.tabs) > 0 {
+            p.open = true
+            p.full = not p.full
+        }
+    } else if name == "side" {
+        s.open = not s.open
+        s.tucked = false
+        s.asked = true
+    } else if name == "save" {
+        save_now(mut u, mut p, mut a)
+    } else if name == "search" {
+        if p.open and p.now >= 0 and p.tabs[p.now].kind == 1 {
+            let at = p.now
+            editor.start_search(mut p.tabs[at].doc)
+            u.focus = p.tabs[at].key + 10
+        }
+    } else if name == "run" {
+        run(mut u, mut p, work.root, about)
+    } else if name == "run-now" {
+        let _ = run_now(mut u, mut p, work)
+    } else {
+        return false
+    }
+    return true
+}
+
+// Gli ordini per cambiare conversazione o cartella. Ritorna true se era uno di questi.
+fn moving(u: mut ui.Ui, c: mut chat.Chats, talks: mut [chat.Talk], fresh: mut chat.Talk, p: mut panel.Panel, a: mut App, o: mut studio.Office, work: mut project.Work, tree: mut files.Tree, name: str, about: str, n: i64, now: i64) -> bool {
+    if name == "new" or name == "new-in" {
+        if name == "new-in" { enter_project(mut a, mut o, mut work, mut tree, mut fresh, n) }
+        chat.go(mut c, mut talks, -1)
+        p.full = false
+        u.focus = box.key()
+    } else if name == "talk" {
+        chat.go(mut c, mut talks, n)
+        p.full = false
+        u.focus = box.key()
+        for i in 0..len(a.list) {
+            if a.list[i].path == talks[c.now].project and i != a.here { enter_project(mut a, mut o, mut work, mut tree, mut fresh, i) }
+        }
+    } else if name == "project" {
+        enter_project(mut a, mut o, mut work, mut tree, mut fresh, n)
+        if c.now >= 0 {
+            if talks[c.now].project != a.list[n].path { chat.go(mut c, mut talks, -1) }
+        }
+        u.focus = box.key()
+    } else if name == "forget" {
+        forget_project(mut a, n)
+        if a.here < 0 {
+            fresh.project = ""
+            chat.go(mut c, mut talks, -1)
+        }
+    } else if name == "add-project" or name == "cli-pick" {
+        let path = ui.pick_folder() else return true
+        let k = add_project(mut a, path)
+        enter_project(mut a, mut o, mut work, mut tree, mut fresh, k)
+        chat.go(mut c, mut talks, -1)
+        u.focus = box.key()
+        if name == "cli-pick" { ui.order(mut u, "cli", "", 0) }
+    } else if name == "cli-in" {
+        // Nella stessa cartella resta la conversazione aperta, in un'altra se ne comincia una.
+        var same = false
+        if c.now >= 0 { same = talks[c.now].project == a.list[n].path }
+        if not same {
+            enter_project(mut a, mut o, mut work, mut tree, mut fresh, n)
+            chat.go(mut c, mut talks, -1)
+        }
+        ui.order(mut u, "cli", "", 0)
+    } else if name == "go-to" {
+        let path = ui.full_path(about)
+        if fs.exists(path) {
+            let k = add_project(mut a, path)
+            enter_project(mut a, mut o, mut work, mut tree, mut fresh, k)
+            chat.go(mut c, mut talks, -1)
+        }
+    } else if name == "dropped" {
+        let path = ui.full_path(about)
+        // Una cartella diventa un progetto; un file si attacca al messaggio, o si apre se
+        // cade sul pannello.
+        if let inside = ui.list_files(path) {
+            let k = add_project(mut a, path)
+            enter_project(mut a, mut o, mut work, mut tree, mut fresh, k)
+            chat.go(mut c, mut talks, -1)
+            if len(inside) == 0 { u.focus = box.key() }
+        } else if p.open and u.mx > a.edge {
+            ui.order(mut u, "open", path, 0)
+        } else {
+            pin_to(c, mut talks, mut fresh, path)
+            u.focus = box.key()
+        }
+    } else {
+        return false
+    }
+    return true
+}
+
+// Un collegamento: un file con la riga, o un indirizzo web.
+fn follow(u: mut ui.Ui, link: str, root: str) {
+    if starts_with(link, "http") {
+        ui.visit(link)
+        return
+    }
+    var path = text.strip_prefix(link, "open:") else link
+    path = text.replace(path, "\\", "/")
+    var row = 0
+    // In fondo può esserci la riga: `main.koli:12`.
+    let colon = text.last_index_of(path, ":") else -1
+    if colon > 1 {
+        row = parse_i64(slice(path, colon + 1, len(path))) else 0
+        if row > 0 { path = slice(path, 0, colon) }
+    }
+    if not starts_with(path, "/") and not (len(path) > 1 and path[1] == ':') { path = root + "/" + path }
+    if fs.exists(path) { ui.order(mut u, "open", path, row) }
+}
+
+// Guarda cosa è cambiato sul disco.
+fn rescan(p: mut panel.Panel, work: mut project.Work, tree: mut files.Tree) {
+    if work.root == "" { return }
+    project.scan(mut work)
+    if tree.root != "" { files.refresh(mut tree) }
+    for i in 0..len(p.tabs) {
+        if p.tabs[i].kind != 1 or p.tabs[i].blank { continue }
+        let changed = editor.refresh(mut p.tabs[i].doc)
+        if changed { p.tabs[i].page.wide = -1.0 }
+    }
+}
+
+fn save_now(u: mut ui.Ui, p: mut panel.Panel, a: mut App) {
+    let at = p.now
+    if not p.open or at < 0 { return }
+    if not panel.save(mut p, at) { return }
+    start_lint(mut a, p, p.tabs[at].path)
+    ui.order(mut u, "scan", "", 0)
+}
+
+fn toggle_panel(u: mut ui.Ui, p: mut panel.Panel) {
+    if p.open {
+        p.open = false
+        p.full = false
+        u.focus = box.key()
+        return
+    }
+    if len(p.tabs) == 0 { panel.open_start(mut p) }
+    p.open = true
+}
+
+fn toggle_term(u: mut ui.Ui, p: mut panel.Panel, root: str) {
+    if p.open and p.now >= 0 {
+        // Dal terminale lo stesso tasto torna indietro.
+        if p.tabs[p.now].kind == 2 {
+            p.open = false
+            u.focus = box.key()
+            return
+        }
+    }
+    if not find_term(mut u, mut p) { panel.open_term(mut u, mut p, root, "") }
+}
+
+// Torna a un terminale già aperto; false se non ce n'è.
+fn find_term(u: mut ui.Ui, p: mut panel.Panel) -> bool {
+    for i in 0..len(p.tabs) {
+        if p.tabs[i].kind != 2 { continue }
+        panel.go(mut u, mut p, i)
+        return true
+    }
+    return false
+}
+
+fn show_files(u: mut ui.Ui, p: mut panel.Panel, work: project.Work) {
+    p.tree_open = true
+    for i in 0..len(p.tabs) {
+        if p.tabs[i].kind == 1 {
+            panel.go(mut u, mut p, i)
+            return
+        }
+    }
+    // Senza file aperti si comincia da quello che di solito conta di più.
+    for name in ["main.koli", "README.md", "src/main.rs", "index.html", "package.json"] {
+        if (index_of(work.files, name) else -1) >= 0 {
+            ui.order(mut u, "open", work.root + "/" + name, 0)
+            return
+        }
+    }
+    if len(work.files) > 0 { ui.order(mut u, "open", work.root + "/" + work.files[0], 0) }
+}
+
+// Il codice che nasce si mostra da solo, una volta per turno: chi lo chiude non lo rivede
+// finché non chiede altro.
+fn show_code(u: mut ui.Ui, c: chat.Chats, talks: [chat.Talk], p: mut panel.Panel, a: mut App) {
+    if c.now < 0 { return }
+    let mark = talks[c.now].id + ":" + to_str(len(talks[c.now].messages))
+    if a.shown == mark { return }
+    a.shown = mark
+    let had = u.focus
+    panel.open_one(mut u, mut p, 5)
+    u.focus = had
+}
+
+// ---- Eseguire
+
+fn on_windows() -> bool {
+    return starts_with(slice(ui.program_folder() + "  ", 1, 3), ":")
+}
+
+// Un testo che una shell legge come una parola sola.
+fn quoted(s: str) -> str {
+    if on_windows() { return "'" + text.replace(s, "'", "''") + "'" }
+    return "'" + text.replace(s, "'", "'\\''") + "'"
+}
+
+// Come si chiama un programma in un terminale.
+fn called(path: str) -> str {
+    if on_windows() { return "& " + quoted(path) }
+    var plain = true
+    for i in 0..len(path) {
+        if path[i] == ' ' or path[i] == '\'' or path[i] == '(' or path[i] == '&' or path[i] == '$' { plain = false }
+    }
+    if plain { return path }
+    return quoted(path)
+}
+
+fn program(c: chat.Chats, who: i64) -> str {
+    if c.services[who].path == "" { return c.services[who].command + "" }
+    return called(c.services[who].path)
+}
+
+// Apre l'agente vero, con la sua interfaccia, nel terminale a destra: riprende la stessa
+// sessione, e se c'è un comando lo esegue subito.
+fn in_terminal(u: mut ui.Ui, c: chat.Chats, t: mut chat.Talk, p: mut panel.Panel, command: str) {
+    let q = t.seats[0]
+    if c.services[q.who].path == "" {
+        panel.open_term(mut u, mut p, t.project, ui.install_line(q.who))
+        return
+    }
+    let busy = t.runs[0].busy
+    // Una sessione si usa da un posto solo alla volta.
+    if not busy { engine.close(mut t.runs[0]) }
+    var line = program(c, q.who)
+    if q.session != "" {
+        if q.who == 0 {
+            line = line + " --resume " + q.session
+            if busy { line = line + " --fork-session" }
+        } else if q.who == 1 {
+            var how = " resume "
+            if busy { how = " fork " }
+            line = line + how + q.session
+        } else {
+            line = line + " --conversation " + q.session
+        }
+    }
+    if command != "" {
+        if q.who == 2 { line = line + " -i" }
+        line = line + " " + quoted(command)
+    }
+    let root = t.project
+    let logo = c.services[q.who].logo + ""
+    // Un terminale da cui quell'agente è già uscito va bene di nuovo.
+    if panel.again(mut u, mut p, root, logo, line) { return }
+    var tab = panel.new_term(u, mut p, root, line)
+    tab.name = c.services[q.who].name + ""
+    tab.sign = logo
+    panel.add(mut p, tab)
+    let at = p.now
+    panel.go(mut u, mut p, at)
+}
+
+fn run(u: mut ui.Ui, p: mut panel.Panel, root: str, path: str) {
+    let k = panel.find_tab(p, 1, path)
+    if k >= 0 {
+        if editor.dirty(p.tabs[k].doc) {
+            let saved = panel.save(mut p, k)
+            if not saved { return }
+        }
+    }
+    var name = panel.inside(root, path)
+    var cwd = root
+    if name == "" {
+        name = fs.file_name(path)
+        cwd = slice(path, 0, len(path) - len(name) - 1)
+    }
+    var koli = "koli"
+    let found = engine.compiler()
+    if found != "" and ui.find_program("koli") == none { koli = called(found) }
+    panel.open_term(mut u, mut p, cwd, koli + " run " + quoted(name))
+}
+
+// Esegue il file aperto, o il programma del progetto. Ritorna quale, o niente.
+fn run_now(u: mut ui.Ui, p: mut panel.Panel, work: project.Work) -> str {
+    if p.open and p.now >= 0 {
+        let at = p.now
+        if p.tabs[at].kind == 1 and panel.is_program(p.tabs[at].doc) {
+            let path = p.tabs[at].path + ""
+            run(mut u, mut p, work.root, path)
+            return fs.file_name(path)
+        }
+    }
+    let all = programs(work)
+    if len(all) == 0 { return "" }
+    run(mut u, mut p, work.root, work.root + "/" + all[0])
+    return all[0] + ""
+}
+
+// I file koli che si possono eseguire; `main.koli` per primo.
+fn programs(work: project.Work) -> [str] {
+    var out: [str] = []
+    for name in work.files {
+        if not ends_with(name, ".koli") { continue }
+        let body = fs.read_file(work.root + "/" + name) else continue
+        if not text.contains("\n" + body, "\nfn main(") { continue }
+        push(mut out, name)
+        if name == "main.koli" { swap(mut out, 0, len(out) - 1) }
+        if len(out) >= 40 { break }
+    }
+    return out
+}
+
+// ---- Parlare con gli agenti
+
+fn send(u: mut ui.Ui, c: mut chat.Chats, talks: mut [chat.Talk], fresh: mut chat.Talk, p: mut panel.Panel, b: mut box.Box, a: mut App, o: mut studio.Office, work: project.Work, now: i64) {
+    var body = trim(fresh.box.body)
+    if c.now >= 0 { body = trim(talks[c.now].box.body) }
+    if body == "" { return }
+    if starts_with(body, "!") and len(body) > 1 {
+        // Come in Claude Code: un comando per il terminale.
+        clear_box(c, mut talks, mut fresh)
+        panel.open_term(mut u, mut p, folder_now(c, talks, fresh), trim(slice(body, 1, len(body))))
+        return
+    }
+    if starts_with(body, "/") {
+        let cut = index_of(body, " ") else len(body)
+        let name = slice(body, 1, cut)
+        let rest = trim(slice(body, cut, len(body)))
+        let at = commands.find(b.commands, name)
+        if at >= 0 {
+            let way = b.commands[at].way + ""
+            if way == "n" {
+                clear_box(c, mut talks, mut fresh)
+                native(mut u, mut c, mut talks, mut fresh, mut p, mut b, mut a, mut o, work, name, rest, now)
+                return
+            }
+            if way == "t" {
+                clear_box(c, mut talks, mut fresh)
+                if c.now >= 0 {
+                    in_terminal(mut u, c, mut talks[c.now], mut p, body)
+                } else {
+                    in_terminal(mut u, c, mut fresh, mut p, body)
+                }
+                return
+            }
+        }
+    }
+    // Se c'è una domanda aperta, ciò che si scrive è la risposta.
+    if c.now >= 0 {
+        let k = c.now
+        if chat.asking(talks[k]) and talks[k].aside.job < 0 {
+            let last = len(talks[k].messages) - 1
+            clear_box(c, mut talks, mut fresh)
+            var how = 0
+            if talks[k].messages[last].reply.asks[0].kind == 2 { how = 1 }
+            decide(mut o, mut talks[k], last, 0, how, body)
+            return
+        }
+    }
+    let said = chat.take(mut c, mut talks, mut fresh, now)
+    if said == "" { return }
+    talks[0].empty = work.root == talks[0].project and len(work.files) <= 2
+    begin(mut c, mut talks[0], o, said, now)
+}
+
+fn clear_box(c: chat.Chats, talks: mut [chat.Talk], fresh: mut chat.Talk) {
+    if c.now >= 0 {
+        field.clear(mut talks[c.now].box)
+    } else {
+        field.clear(mut fresh.box)
+    }
+}
+
+// Dà al primo agente l'ultima domanda di `t`, che dice `said`.
+fn begin(c: mut chat.Chats, t: mut chat.Talk, o: studio.Office, said: str, now: i64) {
+    t.wish = said
+    t.round = 0
+    if len(t.seats) == 2 { t.round = 1 }
+    let last = len(t.messages) - 1
+    let pins = chat.paths_of(t.messages[last].pins)
+    // Un file che non è un'immagine si nomina: l'agente lo legge da sé.
+    var body = said
+    for pin in t.messages[last].pins {
+        if pin.pic < 0 { body = body + "\n\n@" + pin.path }
+    }
+    let s = studio.setup(o, c, t, 0)
+    chat.ask(mut c, mut t, 0, s, body, pins, now)
+}
+
+// Ripete l'ultima domanda di chi usa lo studio.
+fn again(c: mut chat.Chats, talks: mut [chat.Talk], o: studio.Office, now: i64) {
+    let k = c.now
+    if k < 0 { return }
+    if chat.working(talks[k]) { return }
+    var at = -1
+    for i in 0..len(talks[k].messages) {
+        if talks[k].messages[i].who < 0 and talks[k].messages[i].from == "" { at = i }
+    }
+    if at < 0 { return }
+    let body = talks[k].messages[at].reply.body + ""
+    talks[k].pins = copy(talks[k].messages[at].pins)
+    chat.put(mut talks[k], body, "", now)
+    begin(mut c, mut talks[k], o, body, now)
+}
+
+// Ferma tutti quelli che lavorano in `t`; ciò che era in fila torna nella casella.
+fn stop(t: mut chat.Talk) {
+    t.round = 0
+    for i in 0..len(t.runs) {
+        if t.runs[i].busy { engine.halt(mut t.runs[i]) }
+    }
+    if t.aside.job >= 0 { engine.halt(mut t.aside) }
+    if len(t.queue) > 0 {
+        let waiting = join(t.queue, "\n")
+        t.queue = []
+        if t.box.body == "" { field.set(mut t.box, waiting) }
+    }
+}
+
+// La risposta alla domanda `n` del messaggio `at`: 0 no, 1 sì, 2 sì e non chiederlo più.
+fn decide(o: mut studio.Office, t: mut chat.Talk, at: i64, n: i64, how: i64, said: str) {
+    if at >= len(t.messages) { return }
+    if n >= len(t.messages[at].reply.asks) { return }
+    let ask = copy(t.messages[at].reply.asks[n])
+    let mine = studio.answered(mut o, mut t, ask, how, said)
+    if not mine {
+        for i in 0..len(t.seats) {
+            if t.seats[i].who != t.messages[at].who { continue }
+            engine.answer(t.runs[i], ask, how, said)
+            if ask.kind == 3 and how > 0 {
+                // Approvato il piano, si passa a scrivere.
+                t.mode = "edit"
+                t.runs[i].mode = "edit"
+            }
+        }
+        if how == 0 {
+            let step = agent.find_step(t.messages[at].reply, ask.key)
+            if step >= 0 { t.messages[at].reply.steps[step].state = 3 }
+        }
+    }
+    var left: [agent.Ask] = []
+    for i in 0..len(t.messages[at].reply.asks) {
+        if i != n { push(mut left, copy(t.messages[at].reply.asks[i])) }
+    }
+    t.messages[at].reply.asks = left
+}
+
+// Chi siede al posto `place` nella conversazione `id` ha finito: tocca all'altro, o a ciò
+// che si era messo in fila.
+fn finished(c: mut chat.Chats, talks: mut [chat.Talk], o: studio.Office, id: str, place: i64, now: i64) {
+    let k = chat.find_talk(talks, id)
+    if k < 0 { return }
+    if place < 0 {
+        // Un Antigravity vecchio: stessa domanda, nell'altro modo.
+        let at = -1 - place
+        pop(mut talks[k].messages)
+        let last = len(talks[k].messages) - 1
+        if last < 0 { return }
+        let said = talks[k].messages[last].reply.body + ""
+        let s = studio.setup(o, c, talks[k], at)
+        chat.ask(mut c, mut talks[k], at, s, said, [], now)
+        return
+    }
+    let last = chat.last_of(talks[k], talks[k].seats[place].who)
+    if last < 0 { return }
+    let failed = talks[k].messages[last].reply.failed != ""
+    if len(talks[k].seats) == 2 and talks[k].round > 0 {
+        let to = 1 - place
+        // Se l'altro sta lavorando, questa era solo una risposta a una sua domanda.
+        if talks[k].runs[to].busy { return }
+        var fine = false
+        if place == 1 or talks[k].round > 1 { fine = chat.settled(mut talks[k].messages[last]) }
+        if failed or fine or (place == 1 and talks[k].round >= 3) {
+            talks[k].round = 0
+        } else {
+            if place == 1 { talks[k].round += 1 }
+            let said = chat.hand_over(c, talks[k], to)
+            let logo = c.services[talks[k].seats[place].who].logo + ""
+            chat.put(mut talks[k], said, logo, now)
+            let s = studio.setup(o, c, talks[k], to)
+            chat.ask(mut c, mut talks[k], to, s, said, [], now)
+            return
+        }
+    }
+    if chat.working(talks[k]) or len(talks[k].queue) == 0 { return }
+    let next = talks[k].queue[0] + ""
+    var rest: [str] = []
+    for i in 1..len(talks[k].queue) { push(mut rest, talks[k].queue[i]) }
+    talks[k].queue = rest
+    chat.put(mut talks[k], next, "", now)
+    begin(mut c, mut talks[k], o, next, now)
+}
+
+// ---- I comandi che lo studio sa fare da sé
+
+fn native(u: mut ui.Ui, c: mut chat.Chats, talks: mut [chat.Talk], fresh: mut chat.Talk, p: mut panel.Panel, b: mut box.Box, a: mut App, o: mut studio.Office, work: project.Work, name: str, rest: str, now: i64) {
+    let k = c.now
+    if name == "clear" {
+        // Si ricomincia con la stessa gente.
+        if k >= 0 {
+            fresh.seats = copy(talks[k].seats)
+            for i in 0..len(fresh.seats) { fresh.seats[i].session = "" }
+            fresh.runs = chat.new_run_list(len(fresh.seats))
+            fresh.mode = talks[k].mode + ""
+        }
+        ui.order(mut u, "new", "", 0)
+    } else if name == "model" or name == "effort" {
+        var known = false
+        if rest != "" and k >= 0 { known = set_taste(mut c, mut talks[k], name, rest) }
+        if rest != "" and k < 0 { known = set_taste(mut c, mut fresh, name, rest) }
+        if known { return }
+        b.page = 2
+        if name == "effort" { b.page = 1 }
+        b.seat = 0
+        u.menu = box.key() + 410
+        u.pick = -1
+    } else if name == "plan" {
+        if k >= 0 {
+            talks[k].mode = "plan"
+            field.set(mut talks[k].box, rest)
+        } else {
+            fresh.mode = "plan"
+            field.set(mut fresh.box, rest)
+        }
+        if rest != "" { ui.order(mut u, "send", "", 0) }
+    } else if name == "permissions" {
+        u.menu = box.key() + 60
+        u.pick = -1
+    } else if name == "resume" {
+        ui.order(mut u, "palette", "", 0)
+    } else if name == "diff" {
+        ui.order(mut u, "review-open", "", 0)
+    } else if name == "theme" {
+        ui.order(mut u, "theme", "", 0)
+    } else if name == "copy" {
+        if k < 0 { return }
+        var back = parse_i64(rest) else 1
+        var i = len(talks[k].messages) - 1
+        while i >= 0 {
+            if talks[k].messages[i].who >= 0 {
+                back -= 1
+                if back <= 0 {
+                    ui.set_clipboard(talks[k].messages[i].reply.body)
+                    return
+                }
+            }
+            i -= 1
+        }
+    } else if name == "export" {
+        if k < 0 { return }
+        var file = rest
+        if file == "" { file = "conversazione.md" }
+        let path = agent.full(file, talks[k].project)
+        fs.write_file(path, exported(c, talks[k])) else return
+        ui.order(mut u, "open", path, 0)
+    } else if name == "cd" {
+        if rest == "" {
+            ui.order(mut u, "add-project", "", 0)
+        } else {
+            ui.order(mut u, "go-to", agent.full(rest, folder_now(c, talks, fresh)), 0)
+        }
+    } else if name == "branch" or name == "fork" {
+        if k < 0 { return }
+        var t = branch_of(mut c, talks[k], now)
+        if name == "branch" {
+            if rest != "" { t.title = rest }
+            push(mut talks, t)
+            chat.go(mut c, mut talks, len(talks) - 1)
+            return
+        }
+        // La copia lavora da sola; qui si continua come prima.
+        if rest == "" { return }
+        t.parent = talks[k].id + ""
+        t.title = chat.title_of(rest)
+        chat.put(mut t, rest, "", now)
+        begin(mut c, mut t, o, rest, now)
+        push(mut talks, t)
+    } else if name == "exit" {
+        if k >= 0 { chat.shut(mut talks[k]) }
+        ui.order(mut u, "new", "", 0)
+    } else if name == "help" {
+        koli_says(mut c, mut talks, mut fresh, "Come si usa", guide.body(), now)
+    } else if name == "check" or name == "build" or name == "start" {
+        if k >= 0 {
+            if chat.working(talks[k]) { return }
+            chat.put(mut talks[k], "/" + name, "", now)
+        } else {
+            koli_says(mut c, mut talks, mut fresh, "/" + name, "", now)
+        }
+        let at = c.now
+        if name == "check" { check(mut talks[at], work, now) }
+        if name == "build" { build(mut talks[at], work, now) }
+        if name == "start" {
+            let ran = run_now(mut u, mut p, work)
+            if ran == "" {
+                chat.answer(mut talks[at], 3, "", "Serve un file con `fn main()`.", now)
+                return
+            }
+            chat.answer(mut talks[at], 3, "", "", now)
+            note_step(mut talks[at], "koli run " + ran, "")
+            let last = len(talks[at].messages) - 1
+            talks[at].messages[last].reply.steps[0].state = 1
+        }
+    }
+}
+
+// Sceglie un modello o un impegno scritti a mano. Ritorna false se non esiste.
+fn set_taste(c: mut chat.Chats, t: mut chat.Talk, what: str, said: str) -> bool {
+    let who = t.seats[0].who
+    let word = text.lower(said)
+    if what == "effort" {
+        let now = max(0, chat.model_of(c, t.seats[0]))
+        if len(c.services[who].models) == 0 { return false }
+        for level in copy(c.services[who].models[now].levels) {
+            if level != word and text.lower(box.level_name(level)) != word { continue }
+            t.seats[0].level = level + ""
+            c.tastes[who] = t.seats[0]
+            return true
+        }
+        return false
+    }
+    for m in copy(c.services[who].models) {
+        if text.lower(m.id) != word and not text.contains(text.lower(m.name), word) { continue }
+        t.seats[0].model = m.id + ""
+        c.tastes[who] = t.seats[0]
+        return true
+    }
+    return false
+}
+
+// Una copia della conversazione: da qui in poi vanno ognuna per conto suo.
+fn branch_of(c: mut chat.Chats, t: chat.Talk, now: i64) -> chat.Talk {
+    var out = chat.new_talk(chat.new_id(mut c, now), t.project, t.seats, t.mode)
+    for i in 0..len(out.seats) { out.seats[i].fork = out.seats[i].session != "" }
+    out.title = t.title + ""
+    out.when = now
+    for m in t.messages {
+        if m.took < 0 { continue }
+        push(mut out.messages, copy(m))
+    }
+    return out
+}
+
+// La conversazione come un documento.
+fn exported(c: chat.Chats, t: chat.Talk) -> str {
+    var out = "# " + t.title + "\n"
+    for m in t.messages {
+        var name = "Tu"
+        if m.who == 3 { name = "koli" }
+        if m.who >= 0 and m.who < 3 { name = c.services[m.who].name + "" }
+        out = out + "\n## " + name + "\n\n"
+        for q in m.reply.steps {
+            if q.kind == "think" or q.kind == "task" { continue }
+            if q.kind == "say" {
+                out = out + q.about + "\n\n"
+            } else {
+                out = out + "- `" + text.replace(q.about, "`", "'") + "`\n"
+            }
+        }
+        if len(m.reply.steps) > 0 { out = out + "\n" }
+        out = out + m.reply.body + "\n"
+        if m.reply.failed != "" { out = out + "\n> " + m.reply.failed + "\n" }
+    }
+    return out
+}
+
+// Qualcosa che dice lo studio, nella conversazione aperta o in una nuova. Senza `body` si
+// aggiunge solo la domanda.
+fn koli_says(c: mut chat.Chats, talks: mut [chat.Talk], fresh: mut chat.Talk, title: str, body: str, now: i64) {
+    if c.now < 0 {
+        var t = chat.new_talk(chat.new_id(mut c, now), fresh.project, fresh.seats, fresh.mode)
+        t.title = title + ""
+        t.when = now
+        push(mut talks, t)
+        c.now = len(talks) - 1
+        let k = c.now
+        chat.lift(mut c, mut talks, k)
+        if body == "" { chat.put(mut talks[0], title, "", now) }
+    }
+    let k = c.now
+    if body != "" { chat.answer(mut talks[k], 3, body, "", now) }
+    talks[k].follow = true
+}
+
+// ---- Il compilatore
+
+fn check(t: mut chat.Talk, work: project.Work, now: i64) {
+    if engine.compiler() == "" {
+        chat.answer(mut t, 3, "", "Non trovo koli: mettilo nel `PATH` o accanto all'app.", now)
+        return
+    }
+    var names = programs(work)
+    let lib = len(names) == 0
+    if lib {
+        for name in work.files {
+            if ends_with(name, ".koli") { push(mut names, name) }
+        }
+    }
+    if len(names) == 0 {
+        chat.answer(mut t, 3, "", "Non ci sono file koli in questa cartella.", now)
+        return
+    }
+    let started = engine.check(names, lib, work.root) else err {
+        chat.answer(mut t, 3, "", err, now)
+        return
+    }
+    t.aside = started
+    chat.expect(mut t, 3, now)
+    note_step(mut t, "koli check " + join(names, " "), names[0])
+}
+
+fn build(t: mut chat.Talk, work: project.Work, now: i64) {
+    let names = programs(work)
+    if engine.compiler() == "" or len(names) == 0 {
+        chat.answer(mut t, 3, "", "Serve koli e un file con `fn main()`.", now)
+        return
+    }
+    var out = slice(names[0], 0, len(names[0]) - 5)
+    if out == "main" { out = project.name_of(work.root) }
+    if on_windows() { out = out + ".exe" }
+    let started = engine.build(names[0], out, work.root) else err {
+        chat.answer(mut t, 3, "", err, now)
+        return
+    }
+    t.aside = started
+    chat.expect(mut t, 3, now)
+    note_step(mut t, "koli build " + names[0] + " -o " + out, out)
+}
+
+// `file` è ciò di cui parla il comando: il file controllato, o quello che nasce.
+fn note_step(t: mut chat.Talk, command: str, file: str) {
+    let last = len(t.messages) - 1
+    push(mut t.messages[last].reply.steps, agent.new_step("koli", "", command, file, ""))
+}
+
+// ---- Gli errori mentre si scrive
+
+fn start_lint(a: mut App, p: panel.Panel, path: str) {
+    if not ends_with(path, ".koli") or not fs.exists(path) { return }
+    let compiler = engine.compiler()
+    if compiler == "" { return }
+    if a.lint >= 0 { agent.job_stop(a.lint) }
+    a.lint = -1
+    let k = panel.find_tab(p, 1, path)
+    if k < 0 { return }
+    var args = ["check", "--json"]
+    if not panel.is_program(p.tabs[k].doc) { push(mut args, "--lib") }
+    let name = fs.file_name(path)
+    push(mut args, name)
+    let job = agent.job_start(compiler, args, slice(path, 0, len(path) - len(name) - 1), "") else return
+    a.lint = job
+    a.lint_path = path
+    a.lint_rest = ""
+}
+
+fn read_lint(a: mut App, p: mut panel.Panel) {
+    if a.lint < 0 { return }
+    let code = agent.job_code(a.lint)
+    a.lint_rest = a.lint_rest + agent.job_read(a.lint)
+    if code == none { return }
+    a.lint = -1
+    let dir = slice(a.lint_path, 0, len(a.lint_path) - len(fs.file_name(a.lint_path)))
+    // Gli errori vanno al loro file, se è aperto; gli altri file si puliscono solo se controllati.
+    let main_tab = panel.find_tab(p, 1, a.lint_path)
+    if main_tab >= 0 { p.tabs[main_tab].doc.notes = [] }
+    for row in split(a.lint_rest, "\n") {
+        let d = json.parse(row) else continue
+        let top = json.root(d)
+        var path = a.lint_path
+        let file = agent.word(d, top, "file")
+        if file != "" { path = dir + text.replace(file, "\\", "/") }
+        let k = panel.find_tab(p, 1, path)
+        if k < 0 { continue }
+        let line = agent.whole(d, top, "line") - 1
+        if line < 0 or line >= len(p.tabs[k].doc.lines) { continue }
+        let body = p.tabs[k].doc.lines[line]
+        let from = byte_at(body, agent.whole(d, top, "col") - 1)
+        var to = len(body)
+        if agent.whole(d, top, "end_line") - 1 == line { to = byte_at(body, agent.whole(d, top, "end_col") - 1) }
+        push(mut p.tabs[k].doc.notes, editor.Note(row: line, from: from, to: to, what: agent.word(d, top, "msg")))
+    }
+}
+
+// La colonna di koli conta i caratteri, l'editor i byte.
+fn byte_at(s: str, col: i64) -> i64 {
+    var i = 0
+    var n = 0
+    while i < len(s) and n < col {
+        i = field.after(s, i)
+        n += 1
+    }
+    return i
+}
+
+// ---- Ricordare
+
+fn save_state(u: ui.Ui, c: chat.Chats, fresh: chat.Talk, talks: [chat.Talk], p: panel.Panel, s: side.Side, a: mut App) {
+    var out = store.blank()
+    out.dark = u.t.dark
+    out.zoom = a.zoom
+    out.side = s.open or s.tucked
+    out.panel = p.wide
+    out.mode = fresh.mode + ""
+    out.first = fresh.seats[0].who
+    out.tastes = copy(c.tastes)
+    out.off = copy(c.off)
+    if a.here >= 0 { out.here = a.list[a.here].path }
+    store.save(out, a.list, talks)
+    a.stale = false
+}

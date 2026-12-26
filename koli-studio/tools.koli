@@ -1,0 +1,207 @@
+// Gli strumenti che gli agenti possono usare: l'icona, cosa fanno e come si raccontano.
+// Quelli di Claude Code ci sono tutti; quelli degli altri si riconoscono dal nome.
+use text
+
+struct Tool {
+    name: str,
+    icon: str,
+    kind: str,
+    about: str,
+    // Se è uno di quelli di Claude Code, che si possono spegnere.
+    own: bool,
+}
+
+fn t(name: str, icon: str, kind: str, about: str) -> Tool {
+    return Tool(name: name, icon: icon, kind: kind, about: about, own: true)
+}
+
+// Gli strumenti di Claude Code, dal più usato.
+fn all() -> [Tool] {
+    return [
+        t("Read", "doc", "read", "Legge un file"),
+        t("Edit", "edit", "edit", "Modifica un file"),
+        t("Write", "file-new", "write", "Crea o riscrive un file"),
+        t("NotebookEdit", "book", "edit", "Modifica un notebook Jupyter"),
+        t("Bash", "terminal", "run", "Esegue comandi"),
+        t("PowerShell", "terminal", "run", "Esegue comandi di PowerShell"),
+        t("Monitor", "monitor", "run", "Tiene d'occhio un comando in corso"),
+        t("REPL", "repl", "run", "Esegue JavaScript"),
+        t("Glob", "find-file", "search", "Trova i file dal nome"),
+        t("Grep", "find-text", "search", "Cerca dentro i file"),
+        t("LSP", "lsp", "search", "Definizioni, riferimenti ed errori"),
+        t("WebSearch", "web-search", "web", "Cerca sul web"),
+        t("WebFetch", "globe", "web", "Legge una pagina web"),
+        t("Agent", "agent", "agent", "Affida un lavoro a un sub-agent"),
+        t("SendMessage", "forum", "agent", "Scrive a un altro agente"),
+        t("ListAgents", "groups", "agent", "Elenca gli agenti attivi"),
+        t("SubagentHandback", "sub", "agent", "Consegna il lavoro di un sub-agent"),
+        t("Workflow", "workflow", "agent", "Coordina molti sub-agent"),
+        t("AskUserQuestion", "ask", "ask", "Ti fa una domanda"),
+        t("EnterPlanMode", "plan", "plan", "Prepara un piano prima di scrivere"),
+        t("ExitPlanMode", "plan", "plan", "Ti presenta il piano"),
+        t("TaskCreate", "list", "task", "Aggiunge una cosa da fare"),
+        t("TaskUpdate", "list", "task", "Aggiorna una cosa da fare"),
+        t("TaskList", "list", "task", "Rilegge le cose da fare"),
+        t("TaskGet", "list", "task", "Rilegge una cosa da fare"),
+        t("TaskStop", "stop-circle", "task", "Ferma un lavoro in background"),
+        t("TodoWrite", "list", "task", "Tiene la lista delle cose da fare"),
+        t("Skill", "skill", "skill", "Usa una skill"),
+        t("EnterWorktree", "worktree", "other", "Lavora in una copia separata"),
+        t("ExitWorktree", "worktree", "other", "Torna alla cartella di partenza"),
+        t("CronCreate", "schedule", "other", "Programma un lavoro"),
+        t("CronList", "schedule", "other", "Elenca i lavori programmati"),
+        t("CronDelete", "schedule", "other", "Toglie un lavoro programmato"),
+        t("ScheduleWakeup", "alarm", "other", "Decide quando riprendere"),
+        t("RemoteTrigger", "cloud", "other", "Lavori programmati nel cloud"),
+        t("PushNotification", "bell", "other", "Manda una notifica"),
+        t("ReadNotifications", "bell", "other", "Legge le notifiche"),
+        t("ReportFindings", "findings", "other", "Riporta i problemi trovati"),
+        t("CodeHost", "merge", "other", "Commenta su GitLab e Azure DevOps"),
+        t("Artifact", "browser", "other", "Pubblica una pagina su claude.ai"),
+        t("SendUserFile", "attach", "other", "Ti consegna un file"),
+        t("ShareOnboardingGuide", "link", "other", "Condivide la guida del team"),
+        t("ToolSearch", "tools", "other", "Carica altri strumenti"),
+        t("WaitForMcpServers", "plug", "other", "Aspetta i server MCP"),
+        t("ListMcpResourcesTool", "plug", "other", "Elenca le risorse MCP"),
+        t("ReadMcpResourceTool", "plug", "other", "Legge una risorsa MCP"),
+        t("McpEvents", "hook", "other", "Ascolta gli eventi MCP"),
+        t("SearchMcpRegistry", "plug", "other", "Cerca connettori"),
+        t("ListConnectors", "plug", "other", "Elenca i connettori"),
+        t("SuggestConnectors", "plug", "other", "Propone connettori"),
+        t("ListPlugins", "layers", "other", "Elenca i plugin"),
+        t("SearchPlugins", "layers", "other", "Cerca plugin"),
+        t("SuggestPluginInstall", "layers", "other", "Propone plugin"),
+        t("ListSkills", "skill", "other", "Elenca le skill"),
+        t("SearchSkills", "skill", "other", "Cerca skill"),
+        t("SuggestSkills", "skill", "other", "Propone skill"),
+        t("propose_skills", "skill", "other", "Propone skill nuove"),
+        t("EndConversation", "logout", "other", "Chiude la sessione"),
+    ]
+}
+
+// Gli strumenti dello studio, che hanno tutti gli agenti.
+fn studio_icon(name: str) -> str {
+    if starts_with(name, "screen") { return "screen" }
+    if starts_with(name, "browser") { return "browser" }
+    if starts_with(name, "session") { return "forum" }
+    return match name {
+        "agent_spawn" => "agent"
+        "partner_ask" => "pair"
+        "studio_terminal" => "terminal"
+        "studio_open" => "doc"
+        "studio_ask" => "ask"
+        else => "mark"
+    }
+}
+
+fn studio_said(name: str) -> str {
+    return match name {
+        "session_list" => "Elenca le sessioni"
+        "session_create" => "Apre una sessione"
+        "session_send" => "Scrive in una sessione"
+        "session_read" => "Legge una sessione"
+        "session_wait" => "Aspetta una sessione"
+        "session_stop" => "Ferma una sessione"
+        "agent_spawn" => "Affida un compito"
+        "partner_ask" => "Chiede al compagno"
+        "studio_state" => "Guarda lo studio"
+        "studio_open" => "Apre un file"
+        "studio_show" => "Mostra un pannello"
+        "studio_terminal" => "Usa il terminale"
+        "studio_theme" => "Cambia il tema"
+        "studio_ask" => "Ti fa una domanda"
+        "browser_open" => "Apre una pagina"
+        "browser_look" => "Guarda la pagina"
+        "browser_read" => "Legge la pagina"
+        "browser_click" => "Preme nella pagina"
+        "browser_type" => "Scrive nella pagina"
+        "browser_key" => "Preme un tasto nella pagina"
+        "browser_scroll" => "Scorre la pagina"
+        "browser_script" => "Esegue codice nella pagina"
+        "browser_dialog" => "Risponde alla pagina"
+        "browser_console" => "Legge la console della pagina"
+        "screen_look" => "Guarda lo schermo"
+        "screen_click" => "Preme sullo schermo"
+        "screen_move" => "Sposta il puntatore"
+        "screen_drag" => "Trascina sullo schermo"
+        "screen_scroll" => "Scorre sullo schermo"
+        "screen_type" => "Scrive con la tastiera"
+        "screen_key" => "Preme dei tasti"
+        else => said(name)
+    }
+}
+
+// Lo strumento `name`, anche se è di un altro agente o di un server MCP.
+fn find(name: str) -> Tool {
+    for e in all() {
+        if e.name == name { return copy_of(e) }
+    }
+    let low = text.lower(name)
+    // Come li chiama Claude Code: mcp__server__strumento.
+    if starts_with(name, "mcp__") {
+        let rest = slice(name, 5, len(name))
+        let cut = index_of(rest, "__") else 0
+        let tail = slice(rest, min(len(rest), cut + 2), len(rest))
+        if starts_with(rest, "studio__") { return Tool(name: tail, icon: studio_icon(tail), kind: "studio", about: studio_said(tail), own: true) }
+        return Tool(name: tail, icon: "plug", kind: "other", about: slice(rest, 0, cut) + " · " + said(tail), own: false)
+    }
+    if name == "Task" { return Tool(name: "Agent", icon: "agent", kind: "agent", about: "", own: false) }
+    var icon = "bolt"
+    var kind = "other"
+    if has(low, ["command", "terminal", "shell", "execute", "bash"]) {
+        icon = "terminal"
+        kind = "run"
+    } else if has(low, ["write", "replace", "edit", "patch", "create_file"]) {
+        icon = "edit"
+        kind = "edit"
+    } else if has(low, ["search", "grep", "find", "list", "glob"]) {
+        icon = "search"
+        kind = "search"
+    } else if has(low, ["view", "read"]) {
+        icon = "doc"
+        kind = "read"
+    } else if has(low, ["url", "browser", "fetch", "web"]) {
+        icon = "globe"
+        kind = "web"
+    }
+    return Tool(name: name, icon: icon, kind: kind, about: said(name), own: false)
+}
+
+fn copy_of(e: Tool) -> Tool {
+    return Tool(name: e.name, icon: e.icon, kind: e.kind, about: e.about, own: e.own)
+}
+
+fn has(s: str, words: [str]) -> bool {
+    for w in words {
+        if text.contains(s, w) { return true }
+    }
+    return false
+}
+
+fn said(name: str) -> str {
+    return text.replace(name, "_", " ")
+}
+
+fn icon_of(name: str, kind: str) -> str {
+    if name != "" {
+        let found = find(name)
+        if found.icon != "bolt" { return found.icon + "" }
+    }
+    return match kind {
+        "read" => "doc"
+        "edit" => "edit"
+        "write" => "file-new"
+        "run", "koli" => "terminal"
+        "search" => "search"
+        "web" => "globe"
+        "think" => "brain"
+        "say" => "text"
+        "agent" => "agent"
+        "studio" => "mark"
+        "skill" => "skill"
+        "ask" => "ask"
+        "plan" => "plan"
+        "task" => "list"
+        else => "bolt"
+    }
+}

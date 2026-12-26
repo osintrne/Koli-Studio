@@ -1,0 +1,432 @@
+// Una casella di testo, di una riga o di tante: va a capo da sola, si seleziona con il
+// puntatore e con la tastiera, annulla e ripete.
+use "ui.koli"
+
+struct Field {
+    body: str,
+    // Il cursore e l'altro capo della selezione, in byte.
+    at: i64,
+    from: i64,
+    single: bool,
+    // La posizione da tenere salendo e scendendo; negativa se non serve.
+    goal: f64,
+    // Le righe come si vedono: valgono per il testo `seen` largo `wide`.
+    starts: [i64],
+    ends: [i64],
+    seen: str,
+    wide: f64,
+    roll: ui.Scroll,
+    // Per annullare e ripetere.
+    past: [str],
+    past_at: [i64],
+    later: [str],
+    later_at: [i64],
+    // Cosa si stava facendo: scrivere di seguito è una cosa sola.
+    doing: i64,
+}
+
+fn new(single: bool) -> Field {
+    return Field(
+        body: "", at: 0, from: 0, single: single, goal: -1.0, starts: [], ends: [], seen: "",
+        wide: -1.0, roll: ui.scroll(), past: [], past_at: [], later: [], later_at: [], doing: 0
+    )
+}
+
+fn set(f: mut Field, body: str) {
+    remember(mut f, 0)
+    f.body = body
+    f.at = len(body)
+    f.from = f.at
+    f.goal = -1.0
+}
+
+fn clear(f: mut Field) {
+    f = new(f.single)
+}
+
+// ---- I caratteri
+
+// Dove comincia il carattere dopo quello a `i`: può essere lungo più byte.
+fn after(s: str, i: i64) -> i64 {
+    var j = i + 1
+    while j < len(s) and s[j] >= 128 and s[j] < 192 { j += 1 }
+    return min(j, len(s))
+}
+
+fn before(s: str, i: i64) -> i64 {
+    var j = i - 1
+    while j > 0 and s[j] >= 128 and s[j] < 192 { j -= 1 }
+    return max(j, 0)
+}
+
+// Di che tipo è un carattere: gli spazi, le parole e i segni si saltano insieme.
+fn sort_of(c: i64) -> i64 {
+    if c == ' ' or c == '\t' or c == '\n' { return 0 }
+    if (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c > 127 { return 1 }
+    return 2
+}
+
+fn word_after(s: str, i: i64) -> i64 {
+    var j = i
+    if j >= len(s) { return len(s) }
+    let kind = sort_of(s[j])
+    while j < len(s) and sort_of(s[j]) == kind { j += 1 }
+    while j < len(s) and sort_of(s[j]) == 0 and s[j] != '\n' { j += 1 }
+    return j
+}
+
+fn word_before(s: str, i: i64) -> i64 {
+    var j = i
+    while j > 0 and sort_of(s[j - 1]) == 0 { j -= 1 }
+    if j == 0 { return 0 }
+    let kind = sort_of(s[j - 1])
+    while j > 0 and sort_of(s[j - 1]) == kind { j -= 1 }
+    return j
+}
+
+// Il posto più vicino a `x` tra quelli del cursore.
+fn nearest(stops: [f64], s: str, x: f64) -> i64 {
+    var i = 0
+    while i < len(s) {
+        let j = after(s, i)
+        if x < (stops[i] + stops[j]) / 2.0 { return i }
+        i = j
+    }
+    return len(s)
+}
+
+// ---- Le righe
+
+fn wrap(f: mut Field, style: i64, size: f64, w: f64) {
+    if f.wide == w and len(f.starts) > 0 and f.seen == f.body { return }
+    f.starts = []
+    f.ends = []
+    f.wide = w
+    f.seen = f.body
+    var from = 0
+    while true {
+        var to = len(f.body)
+        if not f.single {
+            let end = index_of(slice(f.body, from, len(f.body)), "\n") else -1
+            if end >= 0 { to = from + end }
+        }
+        let row = slice(f.body, from, to)
+        let stops = ui.text_stops(row, style, size)
+        var start = 0
+        var cut = 0
+        var i = 0
+        while i < len(row) and not f.single {
+            let j = after(row, i)
+            if row[i] != ' ' and stops[j] - stops[start] > w and i > start {
+                if cut <= start { cut = i }
+                push(mut f.starts, from + start)
+                push(mut f.ends, from + cut)
+                start = cut
+                i = max(i, cut)
+                continue
+            }
+            if row[i] == ' ' { cut = j }
+            i = j
+        }
+        push(mut f.starts, from + start)
+        push(mut f.ends, to)
+        if to >= len(f.body) { break }
+        from = to + 1
+    }
+}
+
+// Quante righe servono per il testo largo `w`.
+fn rows(f: mut Field, style: i64, size: f64, w: f64) -> i64 {
+    wrap(mut f, style, size, w)
+    return len(f.starts)
+}
+
+fn row_of(f: Field, at: i64) -> i64 {
+    var r = len(f.starts) - 1
+    while r > 0 and f.starts[r] > at { r -= 1 }
+    return max(r, 0)
+}
+
+// ---- Le modifiche
+
+fn remember(f: mut Field, doing: i64) {
+    if doing != 0 and doing == f.doing and len(f.past) > 0 { return }
+    f.doing = doing
+    f.later = []
+    f.later_at = []
+    let body = f.body
+    let at = f.at
+    push(mut f.past, body)
+    push(mut f.past_at, at)
+}
+
+fn undo(f: mut Field) -> bool {
+    if len(f.past) == 0 { return false }
+    let body = f.body
+    let at = f.at
+    push(mut f.later, body)
+    push(mut f.later_at, at)
+    let back = pop(mut f.past)
+    let back_at = pop(mut f.past_at)
+    restore(mut f, back, back_at)
+    return true
+}
+
+fn restore(f: mut Field, body: str, at: i64) {
+    f.body = body
+    f.at = min(at, len(body))
+    f.from = f.at
+    f.goal = -1.0
+    f.doing = 0
+}
+
+fn redo(f: mut Field) -> bool {
+    if len(f.later) == 0 { return false }
+    let body = f.body
+    let at = f.at
+    push(mut f.past, body)
+    push(mut f.past_at, at)
+    let back = pop(mut f.later)
+    let back_at = pop(mut f.later_at)
+    restore(mut f, back, back_at)
+    return true
+}
+
+fn picked(f: Field) -> str {
+    return slice(f.body, min(f.at, f.from), max(f.at, f.from))
+}
+
+// Mette `s` al posto della selezione.
+fn insert(f: mut Field, s: str) {
+    let a = min(f.at, f.from)
+    let b = max(f.at, f.from)
+    f.body = slice(f.body, 0, a) + s + slice(f.body, b, len(f.body))
+    f.at = a + len(s)
+    f.from = f.at
+    f.goal = -1.0
+}
+
+fn move_to(f: mut Field, at: i64, keep: bool) {
+    f.at = at
+    if not keep { f.from = at }
+    f.goal = -1.0
+    f.doing = 0
+}
+
+// Sale o scende di una riga; false se non c'è.
+fn climb(f: mut Field, up: bool, keep: bool, style: i64, size: f64) -> bool {
+    if len(f.starts) == 0 { return false }
+    let r = row_of(f, f.at)
+    var to = r + 1
+    if up { to = r - 1 }
+    if to < 0 or to >= len(f.starts) { return false }
+    let here = ui.text_stops(slice(f.body, f.starts[r], max(f.at, f.starts[r])), style, size)
+    if f.goal < 0.0 { f.goal = here[len(here) - 1] }
+    let row = slice(f.body, f.starts[to], f.ends[to])
+    let want = f.goal
+    move_to(mut f, f.starts[to] + nearest(ui.text_stops(row, style, size), row, want), keep)
+    f.goal = want
+    return true
+}
+
+// Usa la tastiera. Ritorna 0 se non è cambiato niente, 1 se è cambiato il testo, 2 con invio.
+fn typing(u: mut ui.Ui, f: mut Field, style: i64, size: f64) -> i64 {
+    var changed = 0
+    if len(u.typed) > 0 {
+        remember(mut f, 1)
+        insert(mut f, u.typed)
+        if u.typed == " " { f.doing = 0 }
+        u.typed = ""
+        changed = 1
+    }
+    let k = u.key
+    if k == 0 { return changed }
+    let keep = bit_and(u.mods, 1) == 1
+    let ctrl = bit_and(u.mods, 2) == 2
+    let alt = bit_and(u.mods, 4) == 4
+    let all = f.body
+    let some = f.at != f.from
+    var used = true
+    if k == 1 {
+        if f.single or (not keep and not ctrl) {
+            u.key = 0
+            return 2
+        }
+        remember(mut f, 0)
+        insert(mut f, "\n")
+        changed = 1
+    } else if k == 3 or k == 4 {
+        if not some {
+            if k == 3 and ctrl { f.from = word_before(all, f.at) }
+            if k == 3 and not ctrl { f.from = before(all, f.at) }
+            if k == 4 and ctrl { f.from = word_after(all, f.at) }
+            if k == 4 and not ctrl and f.at < len(all) { f.from = after(all, f.at) }
+        }
+        if f.at != f.from {
+            let to = f.from
+            let from = f.at
+            f.from = from
+            remember(mut f, 2)
+            f.from = to
+            insert(mut f, "")
+            changed = 1
+        }
+    } else if k == 6 {
+        if some and not keep {
+            move_to(mut f, min(f.at, f.from), false)
+        } else if ctrl {
+            move_to(mut f, word_before(all, f.at), keep)
+        } else {
+            move_to(mut f, before(all, f.at), keep)
+        }
+    } else if k == 7 {
+        if some and not keep {
+            move_to(mut f, max(f.at, f.from), false)
+        } else if ctrl {
+            move_to(mut f, word_after(all, f.at), keep)
+        } else if f.at < len(all) {
+            move_to(mut f, after(all, f.at), keep)
+        }
+    } else if k == 8 and not f.single {
+        used = climb(mut f, true, keep, style, size)
+        if not used and f.at > 0 {
+            move_to(mut f, 0, keep)
+            used = true
+        }
+    } else if k == 9 and not f.single {
+        used = climb(mut f, false, keep, style, size)
+        if not used and f.at < len(all) {
+            move_to(mut f, len(all), keep)
+            used = true
+        }
+    } else if k == 10 {
+        if ctrl or len(f.starts) == 0 {
+            move_to(mut f, 0, keep)
+        } else {
+            move_to(mut f, f.starts[row_of(f, f.at)], keep)
+        }
+    } else if k == 11 {
+        if ctrl or len(f.starts) == 0 {
+            move_to(mut f, len(all), keep)
+        } else {
+            let r = row_of(f, f.at)
+            var end = f.ends[r]
+            // A fine riga andata a capo il cursore resta prima dello spazio.
+            if r + 1 < len(f.starts) and f.starts[r + 1] == end and end > f.starts[r] { end = before(all, end) }
+            move_to(mut f, end, keep)
+        }
+    } else if ctrl and not alt and k == 'A' {
+        f.from = 0
+        f.at = len(all)
+    } else if ctrl and not alt and k == 'C' {
+        if some { ui.set_clipboard(picked(f)) }
+    } else if ctrl and not alt and k == 'X' {
+        if some {
+            ui.set_clipboard(picked(f))
+            remember(mut f, 0)
+            insert(mut f, "")
+            changed = 1
+        }
+    } else if ctrl and not alt and k == 'V' {
+        var clip_text = ui.clipboard_text()
+        if f.single { clip_text = join(split(clip_text, "\n"), " ") }
+        if len(clip_text) > 0 {
+            remember(mut f, 0)
+            insert(mut f, clip_text)
+            changed = 1
+        }
+    } else if ctrl and not alt and k == 'Z' and not keep {
+        if undo(mut f) { changed = 1 }
+    } else if ctrl and not alt and (k == 'Y' or (k == 'Z' and keep)) {
+        if redo(mut f) { changed = 1 }
+    } else {
+        used = false
+    }
+    if used { u.key = 0 }
+    return changed
+}
+
+// ---- Il disegno
+
+// Una casella larga `w` e alta `h`, con righe alte `tall`. Ritorna come `typing`.
+fn show(u: mut ui.Ui, f: mut Field, k: i64, x: f64, y: f64, w: f64, h: f64, style: i64, size: f64, tall: f64) -> i64 {
+    var done = 0
+    wrap(mut f, style, size, w)
+    let moved = f.at
+    let here = ui.over(u, k, x - 8.0, y - 6.0, w + 16.0, h + 12.0)
+    if here { u.cursor = 2 }
+    // Premere mette il cursore, trascinare seleziona, due colpi prendono una parola.
+    let fresh = here and u.pressed
+    if ui.drag(mut u, k, x - 8.0, y - 6.0, w + 16.0, h + 12.0) {
+        u.cursor = 2
+        let r = min(len(f.starts) - 1, max(0, to_i64((u.my - y + f.roll.at) / tall + 1000.0) - 1000))
+        let row = slice(f.body, f.starts[r], f.ends[r])
+        let at = f.starts[r] + nearest(ui.text_stops(row, style, size), row, u.mx - x)
+        if fresh {
+            u.focus = k
+            u.blink = u.now
+            if u.clicks == 1 {
+                move_to(mut f, at, u.mods == 1)
+            } else if u.clicks == 2 {
+                f.from = word_before(f.body, min(len(f.body), after(f.body, at)))
+                f.at = max(f.from, at)
+                while f.at < len(f.body) and sort_of(f.body[f.at]) == 1 { f.at += 1 }
+            } else {
+                f.from = f.starts[r]
+                f.at = f.ends[r]
+            }
+        } else if u.clicks == 1 and at != f.at {
+            f.at = at
+            u.blink = u.now
+        }
+    }
+    if u.focus == k {
+        done = typing(mut u, mut f, style, size)
+        wrap(mut f, style, size, w)
+    }
+    let lines = len(f.starts)
+    let r = row_of(f, f.at)
+    // Il cursore resta in vista.
+    if f.at != moved or done == 1 {
+        let top = to_f64(r) * tall
+        if top < f.roll.to { f.roll.to = top }
+        if top + tall > f.roll.to + h { f.roll.to = top + tall - h }
+        f.roll.at = f.roll.to
+    }
+    ui.roll(mut u, mut f.roll, k, x, y, w, h, to_f64(lines) * tall)
+    ui.clip(x - 2.0, y, w + 4.0, h)
+    let a = min(f.at, f.from)
+    let b = max(f.at, f.from)
+    for i in 0..lines {
+        let top = y + to_f64(i) * tall - f.roll.at
+        if top + tall < y or top > y + h { continue }
+        let row = slice(f.body, f.starts[i], f.ends[i])
+        let middle = top + tall / 2.0
+        let last = i + 1 == lines
+        let focused = u.focus == k
+        if a < b and b > f.starts[i] and (a < f.ends[i] or (a == f.ends[i] and not last)) {
+            let stops = ui.text_stops(row, style, size)
+            let left = stops[max(0, a - f.starts[i])]
+            var right = stops[min(len(row), b - f.starts[i])]
+            // La riga vuota o quella che continua mostrano un poco di selezione.
+            if b > f.ends[i] { right += 4.0 }
+            ui.rect(x + left, top + 1.0, right - left, tall - 2.0, 3.0, u.t.select)
+        }
+        ui.write(row, x, middle, style, size, u.t.ink)
+        if focused and i == r {
+            let stops = ui.text_stops(slice(row, 0, f.at - f.starts[i]), style, size)
+            caret(mut u, x + stops[len(stops) - 1], middle, size)
+        }
+    }
+    ui.unclip()
+    return done
+}
+
+// Il cursore che lampeggia, mezzo secondo sì e mezzo no.
+fn caret(u: mut ui.Ui, x: f64, y: f64, size: f64) {
+    let since = u.now - u.blink
+    let turn = to_i64(since / 530.0)
+    if turn % 2 == 0 { ui.rect(x - 0.5, y - size * 0.62, 1.5, size * 1.24, 0.5, u.t.ink) }
+    u.again = min(u.again, to_f64(turn + 1) * 530.0 - since + 1.0)
+    ui.typing_at(x, y - size, size * 2.0)
+}

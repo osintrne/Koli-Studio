@@ -1,0 +1,589 @@
+// Claude Code, quello vero: lo stesso programma del terminale, con i suoi file, le sue
+// regole e i suoi strumenti. Resta acceso per tutta la conversazione e parla in JSON, una
+// riga alla volta, come con le app fatte con il suo Agent SDK.
+use json
+use text
+use time
+use "agent.koli"
+use "tools.koli"
+
+// I modelli di Claude, con i nomi che accetta Claude Code. Quelli che dice di avere lui si
+// aggiungono da soli.
+fn models() -> [agent.Model] {
+    let five = ["low", "medium", "high", "xhigh", "max"]
+    let four = ["low", "medium", "high", "max"]
+    return [
+        one("claude-opus-5-6", "Opus 5.6", "Per lavori complessi e attività quotidiane", five, false),
+        one("claude-fable-5-2", "Fable 5.2", "Per le sfide più difficili", five, true),
+        one("claude-sonnet-5-6", "Sonnet 5.6", "Il più efficiente per i compiti semplici", five, false),
+        one("claude-haiku-5-5", "Haiku 5.5", "Il più veloce per risposte rapide", five, false),
+        one("claude-fable-5-1", "Fable 5.1", "", five, true),
+        one("claude-fable-5", "Fable 5", "", five, true),
+        one("claude-opus-5-5", "Opus 5.5", "", five, false),
+        one("claude-opus-5", "Opus 5", "", five, false),
+        one("claude-opus-4-8", "Opus 4.8", "", five, false),
+        one("claude-opus-4-7", "Opus 4.7", "", five, false),
+        one("claude-opus-4-6", "Opus 4.6", "", four, false),
+        one("claude-sonnet-5-5", "Sonnet 5.5", "", five, false),
+        one("claude-sonnet-5", "Sonnet 5", "", five, false),
+        one("claude-sonnet-4-6", "Sonnet 4.6", "", four, false),
+        one("claude-haiku-4-5", "Haiku 4.5", "", [], false),
+    ]
+}
+
+fn one(id: str, name: str, about: str, levels: [str], credits: bool) -> agent.Model {
+    return agent.Model(id: id, name: name, about: about, levels: copy(levels), credits: credits)
+}
+
+fn mode_of(mode: str) -> str {
+    return match mode {
+        "edit" => "acceptEdits"
+        "plan" => "plan"
+        "auto" => "auto"
+        "free" => "bypassPermissions"
+        else => "default"
+    }
+}
+
+fn mode_from(mode: str) -> str {
+    return match mode {
+        "acceptEdits" => "edit"
+        "plan" => "plan"
+        "auto" => "auto"
+        "bypassPermissions" => "free"
+        else => "ask"
+    }
+}
+
+// Accende Claude Code nella cartella `cwd`. `off` sono gli strumenti spenti, `post` il file
+// che gli dice come usare lo studio e `guide` ciò che deve sapere dello studio.
+fn open(a: agent.Service, seat: agent.Seat, cwd: str, mode: str, off: str, post: str, guide: str) -> agent.Run! {
+    var args = [
+        "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        "--include-partial-messages", "--forward-subagent-text", "--permission-prompt-tool", "stdio",
+        "--permission-mode", mode_of(mode),
+    ]
+    if mode == "free" { push(mut args, "--allow-dangerously-skip-permissions") }
+    if seat.model != "" {
+        push(mut args, "--model")
+        push(mut args, seat.model)
+    }
+    if seat.level != "" {
+        push(mut args, "--effort")
+        push(mut args, seat.level)
+    }
+    if post != "" {
+        push(mut args, "--mcp-config")
+        push(mut args, post)
+        push(mut args, "--allowedTools")
+        push(mut args, "mcp__studio")
+    }
+    if off != "" {
+        push(mut args, "--disallowedTools")
+        push(mut args, off)
+    }
+    if seat.session != "" {
+        push(mut args, "--resume")
+        push(mut args, seat.session)
+        if seat.fork { push(mut args, "--fork-session") }
+    }
+    // Gli strumenti dello studio possono aspettare a lungo: una risposta, un altro agente.
+    let env = ["MCP_TOOL_TIMEOUT=7200000", "CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1", "CLAUDE_CODE_ENABLE_TODO_TOOLS=1"]
+    var r = agent.idle()
+    r.job = try agent.job_open(a.path, args, cwd, env)
+    r.kind = "claude"
+    r.cwd = cwd
+    r.model = seat.model
+    r.level = seat.level
+    r.mode = mode
+    r.off = off
+    r.thread = seat.session
+    ask(mut r, "{\"subtype\":\"initialize\",\"appendSystemPrompt\":" + json.quote(guide) + "}", "init")
+    // I pensieri per esteso: da solo manderebbe solo qualche titolo.
+    ask(mut r, "{\"subtype\":\"set_max_thinking_tokens\",\"thinking_display\":\"summarized\"}", "think")
+    return r
+}
+
+// Una richiesta di controllo.
+fn ask(r: mut agent.Run, body: str, what: str) {
+    r.serial += 1
+    push(mut r.waits, r.serial)
+    push(mut r.whats, what)
+    agent.say(r, "{\"type\":\"control_request\",\"request_id\":\"" + to_str(r.serial) + "\",\"request\":" + body + "}")
+}
+
+fn image_kind(path: str) -> str {
+    let low = text.lower(path)
+    if ends_with(low, ".jpg") or ends_with(low, ".jpeg") { return "image/jpeg" }
+    if ends_with(low, ".gif") { return "image/gif" }
+    if ends_with(low, ".webp") { return "image/webp" }
+    if ends_with(low, ".png") { return "image/png" }
+    return ""
+}
+
+// Manda un messaggio, con le immagini di `pins`.
+fn send(r: mut agent.Run, prompt: str, pins: [str]) {
+    if not r.ready {
+        r.prompt = prompt
+        r.pins = copy(pins)
+        return
+    }
+    var blocks = ""
+    for p in pins {
+        let kind = image_kind(p)
+        if kind == "" { continue }
+        let code = agent.file_code(p) else continue
+        blocks = blocks + "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"" + kind + "\",\"data\":\"" + code + "\"}},"
+    }
+    blocks = blocks + "{\"type\":\"text\",\"text\":" + json.quote(prompt) + "}"
+    agent.say(r, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[" + blocks + "]},\"parent_tool_use_id\":null,\"session_id\":" + json.quote(r.thread) + "}")
+}
+
+// Cambia modello, impegno o permessi senza spegnerlo. Ritorna false se va riacceso.
+fn tune(r: mut agent.Run, seat: agent.Seat, mode: str, off: str) -> bool {
+    if r.off != off { return false }
+    if mode != r.mode and (mode == "free" or r.mode == "free") { return false }
+    if seat.model != r.model and seat.model != "" {
+        ask(mut r, "{\"subtype\":\"set_model\",\"model\":" + json.quote(seat.model) + "}", "model")
+        r.model = seat.model
+    }
+    if seat.level != r.level and seat.level != "" {
+        ask(mut r, "{\"subtype\":\"apply_flag_settings\",\"settings\":{\"effortLevel\":" + json.quote(seat.level) + "}}", "level")
+        r.level = seat.level
+    }
+    if mode != r.mode {
+        ask(mut r, "{\"subtype\":\"set_permission_mode\",\"mode\":\"" + mode_of(mode) + "\"}", "mode")
+        r.mode = mode
+    }
+    return true
+}
+
+fn halt(r: mut agent.Run) {
+    ask(mut r, "{\"subtype\":\"interrupt\"}", "halt")
+}
+
+// La risposta a una domanda. `how`: 0 no, 1 sì, 2 sì e non chiederlo più.
+fn answer(r: agent.Run, a: agent.Ask, how: i64, said: str) {
+    var body = ""
+    if how == 0 {
+        var why = said
+        if why == "" { why = "The user does not want this. Ask what to do instead, or take another way." }
+        body = "{\"behavior\":\"deny\",\"message\":" + json.quote(why) + "}"
+    } else {
+        var given = a.given
+        if a.kind == 2 { given = "{\"questions\":" + a.rules + ",\"answers\":" + answers(a, said) + "}" }
+        body = "{\"behavior\":\"allow\",\"updatedInput\":" + given
+        if a.kind == 3 {
+            body = body + ",\"updatedPermissions\":[{\"type\":\"setMode\",\"mode\":\"acceptEdits\",\"destination\":\"session\"}]"
+        } else if how == 2 and a.rules != "" {
+            body = body + ",\"updatedPermissions\":" + a.rules
+        }
+        body = body + "}"
+    }
+    agent.say(r, "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":" + a.id + ",\"response\":" + body + "}}")
+}
+
+// Le scelte fatte, con la domanda come nome. `said` è una risposta scritta a mano.
+fn answers(a: agent.Ask, said: str) -> str {
+    var out = ""
+    for q in a.questions {
+        var one_of = ""
+        for i in 0..len(q.names) {
+            if not q.picked[i] { continue }
+            if one_of != "" { one_of = one_of + ", " }
+            one_of = one_of + q.names[i]
+        }
+        if one_of == "" { one_of = said }
+        if out != "" { out = out + "," }
+        out = out + json.quote(q.text) + ":" + json.quote(one_of)
+    }
+    return "{" + out + "}"
+}
+
+// ---- Ciò che racconta
+
+fn line(r: mut agent.Run, m: mut agent.Reply, a: mut agent.Service, d: json.Doc) {
+    let top = json.root(d)
+    let kind = agent.word(d, top, "type")
+    let session = agent.word(d, top, "session_id")
+    if session != "" {
+        m.session = session
+        r.thread = session
+    }
+    if kind == "control_response" {
+        control(mut r, mut a, d, agent.child(d, top, "response"))
+        return
+    }
+    if kind == "control_request" {
+        wants(r, mut m, d, top)
+        return
+    }
+    if kind == "control_cancel_request" {
+        agent.drop_ask(mut m, json.quote(agent.word(d, top, "request_id")))
+        return
+    }
+    if kind == "rate_limit_event" {
+        let info = agent.child(d, top, "rate_limit_info")
+        let used = agent.real(d, info, "utilization")
+        if used > 0.0 { a.used = used }
+        a.renews = agent.whole(d, info, "resetsAt")
+        return
+    }
+    if kind == "system" {
+        system(mut r, mut m, d, top)
+        return
+    }
+    // Ciò che fanno i suoi aiutanti resta dentro il loro passo.
+    let parent = agent.word(d, top, "parent_tool_use_id")
+    if parent != "" {
+        helper(r, mut m, d, top, parent, kind)
+        return
+    }
+    if kind == "stream_event" {
+        stream(mut r, mut m, d, agent.child(d, top, "event"))
+        return
+    }
+    if kind == "result" {
+        result(mut r, mut m, d, top)
+        return
+    }
+    if kind != "assistant" and kind != "user" { return }
+    let wrong = agent.word(d, top, "error")
+    let content = agent.child(d, agent.child(d, top, "message"), "content")
+    if content >= 0 and json.kind(d, content) == "str" and kind == "assistant" { m.body = json.as_str(d, content) else "" }
+    for i in 0..agent.items(d, content) {
+        let block = json.at(d, content, i) else continue
+        let what = agent.word(d, block, "type")
+        if what == "text" and kind == "assistant" and wrong != "" {
+            m.failed = agent.word(d, block, "text")
+        } else if what == "text" and kind == "assistant" and not r.flows {
+            if m.body != "" { m.body = m.body + "\n\n" }
+            m.body = m.body + agent.word(d, block, "text")
+        } else if what == "thinking" and not r.flows {
+            agent.think(mut m, agent.word(d, block, "thinking"))
+            agent.thought(mut m)
+        } else if what == "tool_use" {
+            tool(mut r, mut m, d, block)
+        } else if what == "tool_result" {
+            let key = agent.word(d, block, "tool_use_id")
+            let body = agent.plain(d, agent.child(d, block, "content"))
+            let good = not agent.yes(d, block, "is_error")
+            let k = agent.find_step(m, key)
+            if k >= 0 and good and m.steps[k].tool == "TaskCreate" { push(mut m.todos, agent.Todo(name: m.steps[k].about + "", state: 0)) }
+            agent.finish(mut m, key, good, body)
+        }
+    }
+}
+
+fn control(r: mut agent.Run, a: mut agent.Service, d: json.Doc, n: i64) {
+    let what = agent.answered(mut r, parse_i64(agent.word(d, n, "request_id")) else -1)
+    if what != "init" { return }
+    let body = agent.child(d, n, "response")
+    let all = agent.child(d, body, "commands")
+    if agent.items(d, all) > 0 {
+        a.commands = []
+        a.abouts = []
+        for i in 0..json.size(d, all) {
+            let c = json.at(d, all, i) else continue
+            push(mut a.commands, agent.word(d, c, "name"))
+            push(mut a.abouts, agent.word(d, c, "description"))
+        }
+    }
+    learn(mut a, d, agent.child(d, body, "models"))
+    r.ready = true
+    if r.prompt != "" {
+        let prompt = r.prompt
+        let pins = copy(r.pins)
+        r.prompt = ""
+        r.pins = []
+        send(mut r, prompt, pins)
+    }
+}
+
+// Un modello che questa lista non conosce ancora si aggiunge in cima.
+fn learn(a: mut agent.Service, d: json.Doc, all: i64) {
+    for i in 0..agent.items(d, all) {
+        let n = json.at(d, all, i) else continue
+        let id = agent.word(d, n, "resolvedModel")
+        if id == "" { continue }
+        var known = false
+        for e in a.models {
+            if e.id == id { known = true }
+        }
+        if known { continue }
+        // La descrizione comincia con il nome: "Opus 5.6 · For complex work".
+        let about = agent.word(d, n, "description")
+        var name = agent.word(d, n, "displayName")
+        let cut = index_of(about, " · ") else 0
+        if cut > 0 and cut < 30 { name = slice(about, 0, cut) }
+        var levels: [str] = []
+        let given = agent.child(d, n, "supportedEffortLevels")
+        for j in 0..agent.items(d, given) {
+            let v = json.at(d, given, j) else continue
+            push(mut levels, json.as_str(d, v) else "")
+        }
+        push(mut a.models, one(id, name, "", levels, text.contains(text.lower(about), "credits")))
+        var k = len(a.models) - 1
+        while k > 0 {
+            swap(mut a.models, k, k - 1)
+            k -= 1
+        }
+    }
+}
+
+fn system(r: mut agent.Run, m: mut agent.Reply, d: json.Doc, top: i64) {
+    let what = agent.word(d, top, "subtype")
+    if what == "init" {
+        r.mode = mode_from(agent.word(d, top, "permissionMode"))
+    } else if what == "status" {
+        let mode = agent.word(d, top, "permissionMode")
+        if mode != "" { r.mode = mode_from(mode) }
+        m.note = ""
+        if agent.word(d, top, "status") == "compacting" { m.note = "compact" }
+        let wrong = agent.word(d, top, "compact_error")
+        if wrong != "" { m.failed = wrong }
+    } else if what == "api_retry" {
+        m.note = to_str(agent.whole(d, top, "attempt")) + "/" + to_str(agent.whole(d, top, "max_retries"))
+    } else if what == "local_command_output" {
+        if m.body != "" { m.body = m.body + "\n\n" }
+        m.body = m.body + agent.word(d, top, "content")
+    } else if what == "permission_denied" {
+        let k = agent.find_step(m, agent.word(d, top, "tool_use_id"))
+        if k >= 0 { m.steps[k].state = 3 }
+    } else if what == "task_progress" {
+        let k = agent.find_step(m, agent.word(d, top, "tool_use_id"))
+        let said = agent.word(d, top, "summary")
+        if k >= 0 and said != "" { m.steps[k].more = said }
+    } else if what == "task_notification" {
+        let key = agent.word(d, top, "tool_use_id")
+        agent.finish(mut m, key, agent.word(d, top, "status") == "completed", agent.word(d, top, "summary"))
+    } else if what == "informational" {
+        if agent.word(d, top, "level") == "warning" {
+            let k = agent.add_step(mut m, agent.new_step("other", "", agent.word(d, top, "content"), "", ""))
+            m.steps[k].state = 2
+        }
+    }
+}
+
+// I pezzi della risposta, appena il modello li scrive.
+fn stream(r: mut agent.Run, m: mut agent.Reply, d: json.Doc, event: i64) {
+    let what = agent.word(d, event, "type")
+    if what == "message_start" {
+        m.note = ""
+        return
+    }
+    if what == "content_block_start" {
+        let block = agent.child(d, event, "content_block")
+        r.block = agent.word(d, block, "type")
+        r.flows = true
+        if r.block == "text" {
+            agent.thought(mut m)
+            if m.body != "" { m.body = m.body + "\n\n" }
+        } else if r.block == "thinking" or r.block == "redacted_thinking" {
+            agent.think(mut m, "")
+        } else if r.block == "tool_use" {
+            agent.thought(mut m)
+            tool(mut r, mut m, d, block)
+        }
+        return
+    }
+    if what == "content_block_stop" {
+        if r.block == "thinking" or r.block == "redacted_thinking" { agent.thought(mut m) }
+        r.block = ""
+        return
+    }
+    if what != "content_block_delta" { return }
+    let delta = agent.child(d, event, "delta")
+    let kind = agent.word(d, delta, "type")
+    if kind == "text_delta" {
+        m.body = m.body + agent.word(d, delta, "text")
+    } else if kind == "thinking_delta" {
+        agent.think(mut m, agent.word(d, delta, "thinking"))
+    } else if kind == "input_json_delta" and r.block_key != "" {
+        agent.feed(mut r.live, agent.word(d, delta, "partial_json"))
+        let k = agent.find_step(m, r.block_key)
+        // Il percorso arriva a pezzi: conta quando è finito.
+        let whole = r.live.path != "" and r.live.name != "file_path" and r.live.name != "notebook_path"
+        if k >= 0 and whole and m.steps[k].path == "" {
+            m.steps[k].path = agent.full(r.live.path, r.cwd)
+            m.steps[k].about = agent.short(r.live.path, r.cwd)
+        }
+    }
+}
+
+// Uno strumento: la prima volta solo il nome, la seconda con tutto ciò che gli serve.
+fn tool(r: mut agent.Run, m: mut agent.Reply, d: json.Doc, block: i64) {
+    let name = agent.word(d, block, "name")
+    let key = agent.word(d, block, "id")
+    let given = agent.child(d, block, "input")
+    var k = agent.find_step(m, key)
+    if k < 0 {
+        let t = tools.find(name)
+        var about = ""
+        if t.own { about = t.about + "" }
+        k = agent.add_step(mut m, agent.new_step(t.kind, name, about, key, ""))
+        r.block_key = ""
+        if t.kind == "edit" or t.kind == "write" {
+            r.block_key = key
+            agent.birth(mut r.live, key, name)
+        }
+    }
+    if given < 0 { return }
+    if json.size(d, given) == 0 { return }
+    var s = m.steps[k]
+    agent.describe(mut s, name, r.cwd, d, given)
+    m.steps[k] = s
+    if s.kind == "edit" or s.kind == "write" {
+        if r.live.key == key {
+            r.live.done = true
+        } else {
+            let body = agent.word(d, given, "content") + agent.word(d, given, "new_string") + agent.word(d, given, "new_source")
+            agent.whole_live(mut r.live, key, s.path, agent.word(d, given, "old_string"), body)
+        }
+    }
+    if name == "TodoWrite" {
+        m.todos = []
+        let all = agent.child(d, given, "todos")
+        for i in 0..agent.items(d, all) {
+            let t = json.at(d, all, i) else continue
+            push(mut m.todos, agent.Todo(name: agent.word(d, t, "content"), state: state_of(agent.word(d, t, "status"))))
+        }
+    } else if name == "TaskUpdate" {
+        let n = (parse_i64(agent.word(d, given, "taskId")) else 0) - 1
+        let state = agent.word(d, given, "status")
+        if n >= 0 and n < len(m.todos) and state != "" { m.todos[n].state = state_of(state) }
+    }
+}
+
+fn state_of(s: str) -> i64 {
+    return match s {
+        "in_progress" => 1
+        "completed" => 2
+        "deleted" => 3
+        else => 0
+    }
+}
+
+// Un sub-agent: una riga per ogni cosa che fa, dentro il passo di chi lo ha chiamato.
+fn helper(r: agent.Run, m: mut agent.Reply, d: json.Doc, top: i64, parent: str, kind: str) {
+    if kind != "assistant" { return }
+    let k = agent.find_step(m, parent)
+    if k < 0 { return }
+    let content = agent.child(d, agent.child(d, top, "message"), "content")
+    for i in 0..agent.items(d, content) {
+        let block = json.at(d, content, i) else continue
+        let what = agent.word(d, block, "type")
+        var row = ""
+        if what == "text" { row = trim(agent.word(d, block, "text")) }
+        if what == "tool_use" {
+            var s = agent.new_step("other", "", "", "", "")
+            agent.describe(mut s, agent.word(d, block, "name"), r.cwd, d, agent.child(d, block, "input"))
+            row = "› " + s.tool + "  " + s.about
+        }
+        if row == "" { continue }
+        var more = m.steps[k].more
+        if more != "" { more = more + "\n" }
+        more = more + row
+        // Resta la parte più recente.
+        if len(more) > agent.most() {
+            let from = index_of(slice(more, len(more) - agent.most(), len(more)), "\n") else 0
+            more = slice(more, len(more) - agent.most() + from + 1, len(more))
+        }
+        m.steps[k].more = more
+    }
+}
+
+// La fine di un turno.
+fn result(r: mut agent.Run, m: mut agent.Reply, d: json.Doc, top: i64) {
+    let said = agent.word(d, top, "result")
+    let wrong = agent.yes(d, top, "is_error")
+    m.cost = agent.real(d, top, "total_cost_usd")
+    if r.halted > 0 {
+        // Fermato da chi lo usa: non è un errore.
+    } else if wrong {
+        if m.failed == "" { m.failed = said }
+        let all = agent.child(d, top, "errors")
+        for i in 0..agent.items(d, all) {
+            let e = json.at(d, all, i) else continue
+            if m.failed == "" { m.failed = json.as_str(d, e) else "" }
+        }
+        if m.failed == "" { m.failed = text.replace(agent.word(d, top, "subtype"), "_", " ") }
+        // L'errore arriva anche come risposta: basta una volta.
+        if trim(m.body) == trim(m.failed) { m.body = "" }
+    } else if trim(m.body) == "" {
+        m.body = said
+    }
+    agent.close_steps(mut m, r.halted == 0)
+    r.live.done = true
+    r.busy = false
+    r.halted = 0
+    r.flows = false
+}
+
+// Una richiesta di Claude Code: un permesso, una domanda, un piano.
+fn wants(r: agent.Run, m: mut agent.Reply, d: json.Doc, top: i64) {
+    let id = json.quote(agent.word(d, top, "request_id"))
+    let q = agent.child(d, top, "request")
+    let what = agent.word(d, q, "subtype")
+    if what != "can_use_tool" {
+        // Le altre qui non si possono mostrare: meglio un no che lasciarlo ad aspettare.
+        var body = "{\"subtype\":\"error\",\"request_id\":" + id + ",\"error\":\"not supported here\"}"
+        if what == "elicitation" { body = "{\"subtype\":\"success\",\"request_id\":" + id + ",\"response\":{\"action\":\"decline\"}}" }
+        agent.say(r, "{\"type\":\"control_response\",\"response\":" + body + "}")
+        return
+    }
+    let name = agent.word(d, q, "tool_name")
+    let given = agent.child(d, q, "input")
+    var a = agent.new_ask(id, 1, name)
+    a.key = agent.word(d, q, "tool_use_id")
+    a.given = agent.raw(d, q, "input")
+    a.rules = always(d, agent.child(d, q, "permission_suggestions"))
+    a.more = agent.word(d, q, "decision_reason")
+    var s = agent.new_step("other", name, "", "", "")
+    agent.describe(mut s, name, r.cwd, d, given)
+    a.about = agent.word(d, q, "description")
+    a.body = s.about
+    if name == "AskUserQuestion" {
+        a.kind = 2
+        a.rules = agent.raw(d, given, "questions")
+        a.questions = questions(d, agent.child(d, given, "questions"))
+    } else if name == "ExitPlanMode" {
+        a.kind = 3
+        a.body = agent.word(d, given, "plan")
+    }
+    push(mut m.asks, a)
+}
+
+// Le regole da salvare per non chiedere più: quelle scritte nel progetto, o tutte.
+fn always(d: json.Doc, all: i64) -> str {
+    var kept = ""
+    for i in 0..agent.items(d, all) {
+        let e = json.at(d, all, i) else continue
+        if agent.word(d, e, "type") != "addRules" { continue }
+        if kept != "" { kept = kept + "," }
+        kept = kept + json.write(d, e)
+    }
+    if kept != "" { return "[" + kept + "]" }
+    if agent.items(d, all) == 0 { return "" }
+    return json.write(d, all)
+}
+
+fn questions(d: json.Doc, all: i64) -> [agent.Question] {
+    var out: [agent.Question] = []
+    for i in 0..agent.items(d, all) {
+        let n = json.at(d, all, i) else continue
+        var q = agent.Question(
+            text: agent.word(d, n, "question"), head: agent.word(d, n, "header"), id: agent.word(d, n, "id"),
+            many: agent.yes(d, n, "multiSelect"), names: [], notes: [], picked: []
+        )
+        let options = agent.child(d, n, "options")
+        for j in 0..agent.items(d, options) {
+            let o = json.at(d, options, j) else continue
+            push(mut q.names, agent.word(d, o, "label"))
+            push(mut q.notes, agent.word(d, o, "description"))
+            push(mut q.picked, false)
+        }
+        push(mut out, q)
+    }
+    return out
+}

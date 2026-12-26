@@ -1,0 +1,270 @@
+// Il codice mentre nasce, a destra della conversazione: si vede scrivere una lettera dopo
+// l'altra. Quando sta nascendo un progetto intero, in cima gira la sfera.
+use text
+use "ui.koli"
+use "syntax.koli"
+use "agent.koli"
+use "chat.koli"
+
+struct View {
+    // Quale file si sta guardando: un numero nuovo per ogni file, e di quale conversazione.
+    serial: i64,
+    talk: str,
+    // Le righe già complete, lo stato dei colori all'inizio di ognuna e fin dove si è letto.
+    lines: [str],
+    states: [i64],
+    read: i64,
+    // Quanti byte si vedono già.
+    shown: f64,
+    roll: ui.Scroll,
+    follow: bool,
+    // L'ultimo codice visto: resta finché il file dopo non comincia davvero.
+    last: agent.Live,
+    // Da quando la sfera è in scena: all'inizio ha tutto il pannello per sé.
+    since: f64,
+}
+
+fn new() -> View {
+    return View(
+        serial: -1, talk: "", lines: [], states: [0], read: 0, shown: 0.0, roll: ui.scroll(), follow: true,
+        last: agent.no_live(), since: -1.0
+    )
+}
+
+fn row_tall() -> f64 {
+    return 20.0
+}
+
+fn code_size() -> f64 {
+    return 12.5
+}
+
+// Le lettere di "Generating", che si accendono una dopo l'altra come nell'originale.
+fn letters(u: ui.Ui, x: f64, y: f64, size: f64) {
+    let word = "Generating"
+    // La scritta è larga poco più di metà della sfera.
+    let want = size * 0.54
+    let em = to_f64(to_i64(20.0 * want / max(1.0, ui.text_width(word, 0, 20.0)) * 4.0 + 0.5)) / 4.0
+    if em < 6.0 { return }
+    let stops = ui.text_stops(word, 0, em)
+    let left = x - stops[len(word)] / 2.0
+    for i in 0..len(word) {
+        var p = u.now / 2000.0 - to_f64(i) * 0.05
+        p = p - to_f64(to_i64(p))
+        if p < 0.0 { p += 1.0 }
+        // Da spenta a piena in un quinto del giro, poi piano indietro.
+        var light = 0.4
+        var grow = 0.0
+        if p < 0.2 {
+            let e = soft_step(p / 0.2)
+            light = 0.4 + 0.6 * e
+            grow = e
+        } else if p < 0.4 {
+            let e = soft_step((p - 0.2) / 0.2)
+            light = 1.0 - 0.3 * e
+            grow = 1.0 - e
+        } else {
+            light = 0.7 - 0.3 * soft_step((p - 0.4) / 0.6)
+        }
+        let big = em * (1.0 + 0.15 * to_f64(to_i64(grow * 6.0 + 0.5)) / 6.0)
+        let c = slice(word, i, i + 1)
+        let middle = left + (stops[i] + stops[i + 1]) / 2.0
+        ui.write(c, middle - ui.text_width(c, 0, big) / 2.0, y, 0, big, ui.alpha(ui.hex("#ffffff"), light))
+    }
+}
+
+fn soft_step(t: f64) -> f64 {
+    return t * t * (3.0 - 2.0 * t)
+}
+
+// Divide in righe ciò che è arrivato e tiene i colori.
+fn absorb(v: mut View, body: str, lang: i64, t: ui.Theme) {
+    while true {
+        var end = v.read
+        while end < len(body) and body[end] != '\n' { end += 1 }
+        if end >= len(body) { return }
+        let row = slice(body, v.read, end)
+        push(mut v.lines, row)
+        let painted = syntax.paint(row, lang, v.states[len(v.states) - 1], t)
+        push(mut v.states, painted.state)
+        v.read = end + 1
+    }
+}
+
+// Il pannello del codice dal vivo per la conversazione `t`, al posto `at`.
+fn show(u: mut ui.Ui, v: mut View, t: chat.Talk, x: f64, y: f64, w: f64, h: f64) {
+    let k = ui.id(60, 0)
+    // Quale dei due sta scrivendo, o chi ha scritto per ultimo.
+    var at = 0
+    for i in 1..len(t.runs) {
+        if t.runs[i].live.serial == 0 { continue }
+        if t.runs[i].busy or (t.runs[i].began > t.runs[at].began and not t.runs[at].busy) { at = i }
+    }
+    var l = t.runs[at].live
+    let name = t.id + to_str(at)
+    if v.talk != name {
+        v = new()
+        v.talk = name
+    }
+    // Un file appena cominciato non ha ancora niente da mostrare: intanto resta quello prima.
+    if len(l.body) > 0 or l.old != "" {
+        v.last = l
+    } else {
+        l = v.last
+    }
+    if v.serial != l.serial {
+        let kept = v.last
+        let since = v.since
+        v = new()
+        v.talk = name
+        v.serial = l.serial
+        v.last = kept
+        v.since = since
+    }
+    let coding = l.serial > 0
+    if not t.big { v.since = -1.0 }
+    if t.big and v.since < 0.0 { v.since = u.now }
+    // Il palco della sfera: per un momento tutto il pannello, poi una fascia in cima al codice.
+    let big = ui.ease_from(mut u, k, 0.0, ui.flag(t.big), 6.0)
+    var stage_to = h
+    if coding and u.now - v.since > 1900.0 { stage_to = 190.0 }
+    let stage = ui.ease_from(mut u, k + 1, h, stage_to, 7.0) * min(1.0, big * 1.4)
+    if not t.big and big < 0.01 { ui.set_value(mut u, k + 1, h) }
+    if big > 0.01 {
+        let near = 1.0 - max(0.0, min(1.0, (stage - 190.0) / max(1.0, h - 190.0)))
+        let full = min(240.0, min(w, h) * 0.62)
+        // Entra crescendo, con un piccolo rimbalzo.
+        let jump = big * (1.0 + 0.35 * (1.0 - big))
+        let size = (full + (130.0 - full) * near) * (0.55 + 0.45 * jump)
+        let cx = x + w / 2.0 + (105.0 - w / 2.0) * near
+        let cy = y + stage / 2.0
+        ui.enter(mut u, x, y, w, max(1.0, stage))
+        ui.dim(min(1.0, big * 1.3))
+        ui.orb(cx, cy, size)
+        letters(u, cx, cy, size)
+        ui.undim()
+        // Chi si sta scrivendo adesso, tra i file nati.
+        var writing = ""
+        for r in t.runs {
+            if not r.live.done { writing = r.live.path + "" }
+        }
+        if near > 0.93 { born_files(mut u, t, writing, x + 200.0, y, w - 220.0, stage, (near - 0.93) / 0.07 * big) }
+        ui.leave(mut u)
+        u.moving = true
+    }
+    if not coding {
+        // Niente ancora: chi lavora, in grande e quasi spento.
+        if big > 0.01 { return }
+        if chat.working(t) {
+            ui.lattice(x + w / 2.0 - 17.0, y + h / 2.0 - 17.0, 9.0, 3.5, ui.alpha(u.t.ink, 0.35))
+        } else {
+            ui.icon("lsp", x + w / 2.0, y + h / 2.0, 44.0, ui.alpha(u.t.ink, 0.16))
+        }
+        return
+    }
+    let room = h - stage
+    if room < 60.0 { return }
+    code(mut u, mut v, l, t.runs[at].cwd, k + 10, x, y + stage, w, room)
+}
+
+// I file nati in questo turno, accanto alla sfera: gli ultimi che ci stanno.
+fn born_files(u: mut ui.Ui, t: chat.Talk, writing: str, x: f64, y: f64, w: f64, h: f64, light: f64) {
+    if w < 80.0 { return }
+    let tall = 26.0
+    let most = max(1, to_i64((h - 30.0) / tall))
+    let n = len(t.born)
+    let from = max(0, n - most)
+    let shown = n - from
+    var line = y + h / 2.0 - to_f64(shown) * tall / 2.0 + tall / 2.0
+    ui.dim(min(1.0, max(0.0, light)))
+    for i in from..n {
+        let path = t.born[i]
+        let name = agent.short(path, t.project)
+        ui.icon(syntax.icon_of(path), x + 8.0, line, 15.0, u.t.leaf)
+        ui.line_of(name, x + 24.0, line, w - 60.0, 0, 13.0, u.t.ink, u.t.card)
+        if i + 1 == n and path == writing {
+            ui.busy(u, x + w - 14.0, line)
+        } else {
+            ui.icon("check", x + w - 14.0, line, 15.0, u.t.good)
+        }
+        line += tall
+    }
+    ui.undim()
+}
+
+fn code(u: mut ui.Ui, v: mut View, l: agent.Live, cwd: str, k: i64, x: f64, y: f64, w: f64, h: f64) {
+    if h < 60.0 { return }
+    let lang = syntax.language(l.path)
+    // Il testo si scopre in fretta quando arriva tutto insieme, al suo passo quando nasce.
+    let total = to_f64(len(l.body))
+    let gap = total - v.shown
+    if gap > 0.5 {
+        let pace = max(gap * 7.0, 900.0)
+        v.shown = min(total, v.shown + pace * max(u.dt, 0.004))
+        u.moving = true
+    }
+    var upto = min(len(l.body), to_i64(v.shown))
+    while upto > 0 and upto < len(l.body) and l.body[upto] >= 128 and l.body[upto] < 192 { upto -= 1 }
+    let body = slice(l.body, 0, upto)
+    absorb(mut v, body, lang, u.t)
+    let rest = slice(body, v.read, len(body))
+    // L'ultima riga conta se c'è scritto qualcosa, o se si sta ancora scrivendo.
+    var tail = 1
+    if rest == "" and l.done and len(v.lines) > 0 { tail = 0 }
+    // In cima il file.
+    let head = 44.0
+    let short = agent.short(l.path, cwd)
+    ui.icon(syntax.icon_of(l.path), x + 24.0, y + 22.0, 16.0, u.t.leaf)
+    ui.line_of(short, x + 42.0, y + 22.0, w - 150.0, 0, 13.0, u.t.ink, u.t.card)
+    let count = "+" + to_str(len(v.lines) + tail)
+    ui.write(count, x + w - 20.0 - ui.text_width(count, 0, 12.5), y + 22.0, 0, 12.5, u.t.good)
+    // Le righe vecchie di una modifica, poi quelle nuove.
+    var old: [str] = []
+    if l.edit and l.old != "" { old = split(l.old, "\n") }
+    let before = len(old)
+    let tall = row_tall()
+    let rows = before + len(v.lines) + tail
+    let from = y + head
+    let room = h - head
+    let size = to_f64(rows) * tall + 60.0
+    if u.wheel > 0.0 and ui.over(u, k, x, from, w, room) { v.follow = false }
+    if v.follow { v.roll.to = max(0.0, size - room) }
+    ui.roll(mut u, mut v.roll, k, x, from, w, room, size)
+    if v.roll.to >= max(0.0, size - room) - 2.0 { v.follow = true }
+    ui.enter(mut u, x, from, w, room)
+    let digits = max(3, len(to_str(rows)))
+    let num_w = ui.text_width("0", 3, 11.5) * to_f64(digits) + 30.0
+    let first = max(0, to_i64(v.roll.at / tall))
+    for i in first..min(rows, first + to_i64(room / tall) + 2) {
+        let line = from + 8.0 + to_f64(i) * tall - v.roll.at
+        let middle = line + tall / 2.0
+        if i < before {
+            ui.rect(x, line, w, tall, 0.0, ui.alpha(u.t.bad, 0.11))
+            let painted = syntax.paint(old[i], lang, 0, u.t)
+            ui.write_spans(old[i], x + num_w, middle, 3, code_size(), u.t.soft, painted.spans)
+            continue
+        }
+        let at = i - before
+        let last = at == len(v.lines)
+        var row = ""
+        if last {
+            row = rest + ""
+        } else {
+            row = v.lines[at] + ""
+        }
+        if l.edit { ui.rect(x, line, w, tall, 0.0, ui.alpha(u.t.good, 0.10)) }
+        let label = to_str(at + 1)
+        ui.write(label, x + num_w - 16.0 - ui.text_width(label, 3, 11.5), middle, 3, 11.5, u.t.faint)
+        let painted = syntax.paint(row, lang, v.states[at], u.t)
+        ui.write_spans(row, x + num_w, middle, 3, code_size(), u.t.ink, painted.spans)
+        if last and (not l.done or gap > 0.5) {
+            // Il punto in cui si sta scrivendo.
+            let cx = x + num_w + ui.text_width(row, 3, code_size()) + 2.0
+            ui.shadow(cx, middle - 8.0, 8.0, 16.0, 3.0, 18.0, ui.alpha(u.t.accent, 0.8))
+            ui.rect(cx, middle - 8.0, 8.0, 16.0, 2.5, u.t.accent)
+        }
+    }
+    if v.roll.at > 1.0 { ui.fade(x, from, w, 18.0, u.t.card, ui.alpha(u.t.card, 0.0), true) }
+    ui.leave(mut u)
+    ui.bar(mut u, mut v.roll, k + 2, x, from, w, room, size)
+}

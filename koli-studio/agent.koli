@@ -1,0 +1,590 @@
+// Gli agenti: chi sono, cosa fanno e cosa raccontano. Qui ci sono le parti in comune; come
+// si parla con ognuno sta in `claude.koli`, `codex.koli` e `agy.koli`.
+use env
+use json
+use text
+use time
+use "ui.koli"
+use "diff.koli"
+use "tools.koli"
+
+extern "desktop" {
+    fn job_start(program: str, args: [str], cwd: str, data: str) -> i64!
+    fn job_open(program: str, args: [str], cwd: str, env: [str]) -> i64!
+    fn job_write(id: i64, data: str)
+    fn job_hush(id: i64)
+    fn job_read(id: i64) -> str
+    fn job_errors(id: i64) -> str
+    fn job_code(id: i64) -> i64?
+    fn job_stop(id: i64)
+    fn file_code(path: str) -> str!
+}
+
+// ---- Chi c'è
+
+struct Model {
+    id: str,
+    name: str,
+    about: str,
+    // Quanto si può impegnare, dal meno al più; vuoto se non si sceglie.
+    levels: [str],
+    // Si paga con i crediti, a parte.
+    credits: bool,
+}
+
+struct Service {
+    name: str,
+    // Il comando, che è anche il nome del logo in piccolo.
+    command: str,
+    logo: str,
+    // Dove sta, o niente se non è installato.
+    path: str,
+    models: [Model],
+    // I comandi che ha detto di avere nell'ultima sessione, e cosa fanno.
+    commands: [str],
+    abouts: [str],
+    // Quanto resta del piano: percentuale usata e quando riparte, o -1.
+    used: f64,
+    renews: i64,
+}
+
+// Un posto in una conversazione: quale servizio, con che modello e quanto impegno.
+struct Seat {
+    who: i64,
+    model: str,
+    level: str,
+    session: str,
+    // Se si riparte da una copia di quella sessione, lasciando stare l'originale.
+    fork: bool,
+}
+
+// ---- Cosa raccontano
+
+// Una cosa fatta dall'agente.
+struct Step {
+    // "read", "edit", "write", "run", "search", "web", "think", "say", "agent", "studio", "koli"
+    // o "other"; e il nome vero dello strumento.
+    kind: str,
+    tool: str,
+    about: str,
+    more: str,
+    key: str,
+    // Il file toccato, con il percorso intero.
+    path: str,
+    plus: i64,
+    minus: i64,
+    // 0 in corso, 1 fatto, 2 fallito, 3 rifiutato.
+    state: i64,
+    // Se si vede cosa ha risposto.
+    open: bool,
+    // Quando è cominciato e quanto è durato, in millisecondi.
+    began: i64,
+    took: i64,
+    // Un'immagine da mostrare sotto, o -1.
+    shot: i64,
+}
+
+struct Todo {
+    name: str,
+    // 0 da fare, 1 in corso, 2 fatto.
+    state: i64,
+}
+
+struct Question {
+    text: str,
+    head: str,
+    // Come la chiama l'agente, se le dà un nome.
+    id: str,
+    many: bool,
+    names: [str],
+    notes: [str],
+    picked: [bool],
+}
+
+// Una domanda che ferma l'agente finché non c'è una risposta.
+struct Ask {
+    // Il numero della richiesta, così com'è scritto nel suo messaggio.
+    id: str,
+    // 1 il permesso di fare una cosa, 2 domande con delle scelte, 3 un piano da approvare,
+    // 4 il permesso di usare lo schermo.
+    kind: i64,
+    tool: str,
+    about: str,
+    more: str,
+    // Il comando, il codice o il piano per intero.
+    body: str,
+    // Ciò che va rimandato indietro tale e quale, e le regole per non chiederlo più.
+    given: str,
+    rules: str,
+    key: str,
+    // Le risposte possibili, per chi le decide da sé: una volta, sempre, no.
+    options: [str],
+    questions: [Question],
+}
+
+struct Reply {
+    body: str,
+    steps: [Step],
+    todos: [Todo],
+    asks: [Ask],
+    failed: str,
+    session: str,
+    // Una cosa da sapere mentre si aspetta: un tentativo, il riassunto in corso.
+    note: str,
+    // Quanto è costata, in dollari, se si sa.
+    cost: f64,
+}
+
+// Il codice che sta nascendo, una lettera alla volta.
+struct Live {
+    key: str,
+    path: str,
+    // Il testo arrivato fin qui, e quello che sostituisce.
+    body: str,
+    old: str,
+    edit: bool,
+    done: bool,
+    // Quando è cominciato: un numero nuovo per ogni file.
+    serial: i64,
+    // La lettura del JSON a metà: cosa si sta leggendo e il pezzo non ancora capito.
+    raw: str,
+    at: i64,
+    inside: i64,
+    name: str,
+}
+
+// Un agente al lavoro. `job` è -1 quando non c'è nessun processo.
+struct Run {
+    job: i64,
+    // Il protocollo: "claude", "codex", "acp", "agy", "check" o "build".
+    kind: str,
+    cwd: str,
+    // L'ultima riga, se non è ancora arrivata tutta.
+    rest: str,
+    errors: str,
+    // Se ha risposto al saluto e se sta lavorando.
+    ready: bool,
+    busy: bool,
+    // Quando gli si è chiesto di fermarsi, o 0.
+    halted: i64,
+    serial: i64,
+    // Le richieste che aspettano risposta: il numero e cosa si era chiesto.
+    waits: [i64],
+    whats: [str],
+    thread: str,
+    turn: str,
+    // Come è regolato il processo adesso.
+    model: str,
+    level: str,
+    mode: str,
+    off: str,
+    // Ciò che si manda appena è pronto.
+    prompt: str,
+    pins: [str],
+    live: Live,
+    // Il blocco che sta arrivando: "", "text", "think" o "tool", e il suo nome.
+    block: str,
+    block_key: str,
+    // Se il testo arriva a pezzi: allora la copia intera non serve.
+    flows: bool,
+    // Mentre ripete la storia passata non c'è niente da mostrare.
+    replay: bool,
+    began: i64,
+}
+
+fn no_live() -> Live {
+    return Live(key: "", path: "", body: "", old: "", edit: false, done: true, serial: 0, raw: "", at: 0, inside: 0, name: "")
+}
+
+fn idle() -> Run {
+    return Run(
+        job: -1, kind: "", cwd: "", rest: "", errors: "", ready: false, busy: false, halted: 0, serial: 0,
+        waits: [], whats: [], thread: "", turn: "", model: "", level: "", mode: "", off: "", prompt: "", pins: [],
+        live: no_live(), block: "", block_key: "", flows: false, replay: false, began: 0
+    )
+}
+
+fn blank() -> Reply {
+    return Reply(body: "", steps: [], todos: [], asks: [], failed: "", session: "", note: "", cost: 0.0)
+}
+
+fn new_step(kind: str, tool: str, about: str, key: str, path: str) -> Step {
+    return Step(
+        kind: kind, tool: tool, about: about, more: "", key: key, path: path, plus: 0, minus: 0, state: 0,
+        open: false, began: time.now_ms(), took: 0, shot: -1
+    )
+}
+
+fn new_ask(id: str, kind: i64, tool: str) -> Ask {
+    return Ask(
+        id: id, kind: kind, tool: tool, about: "", more: "", body: "", given: "", rules: "", key: "",
+        options: [], questions: []
+    )
+}
+
+// ---- Il JSON, senza inciampare in ciò che manca
+
+fn child(d: json.Doc, n: i64, name: str) -> i64 {
+    if n < 0 { return -1 }
+    if json.kind(d, n) != "object" { return -1 }
+    return json.get(d, n, name) else -1
+}
+
+fn word(d: json.Doc, n: i64, name: str) -> str {
+    let k = child(d, n, name)
+    if k < 0 { return "" }
+    return json.as_str(d, k) else ""
+}
+
+fn yes(d: json.Doc, n: i64, name: str) -> bool {
+    let k = child(d, n, name)
+    if k < 0 { return false }
+    return json.as_bool(d, k) else false
+}
+
+fn whole(d: json.Doc, n: i64, name: str) -> i64 {
+    let k = child(d, n, name)
+    if k < 0 { return 0 }
+    return json.as_i64(d, k) else 0
+}
+
+fn real(d: json.Doc, n: i64, name: str) -> f64 {
+    let k = child(d, n, name)
+    if k < 0 { return 0.0 }
+    if let v = json.as_f64(d, k) { return v }
+    return to_f64(json.as_i64(d, k) else 0)
+}
+
+// Un pezzo di JSON così com'è, o niente.
+fn raw(d: json.Doc, n: i64, name: str) -> str {
+    let k = child(d, n, name)
+    if k < 0 { return "" }
+    return json.write(d, k)
+}
+
+fn items(d: json.Doc, n: i64) -> i64 {
+    if n < 0 { return 0 }
+    if json.kind(d, n) != "array" { return 0 }
+    return json.size(d, n)
+}
+
+// Il testo di un risultato, che può essere una lista di blocchi.
+fn plain(d: json.Doc, n: i64) -> str {
+    if n < 0 { return "" }
+    if json.kind(d, n) == "str" { return json.as_str(d, n) else "" }
+    var out = ""
+    for i in 0..items(d, n) {
+        let b = json.at(d, n, i) else continue
+        let said = word(d, b, "text")
+        if said == "" { continue }
+        if out != "" { out = out + "\n" }
+        out = out + said
+    }
+    return out
+}
+
+// ---- Parlare con un processo
+
+fn say(r: Run, row: str) {
+    job_write(r.job, row + "\n")
+}
+
+// Una richiesta JSON-RPC; `what` è come la si riconosce quando torna la risposta.
+fn call(r: mut Run, method: str, params: str, what: str) {
+    r.serial += 1
+    push(mut r.waits, r.serial)
+    push(mut r.whats, what)
+    say(r, "{\"jsonrpc\":\"2.0\",\"id\":" + to_str(r.serial) + ",\"method\":" + json.quote(method) + ",\"params\":" + params + "}")
+}
+
+// Cosa si era chiesto con il numero `id`, tolto dalla lista.
+fn answered(r: mut Run, id: i64) -> str {
+    for i in 0..len(r.waits) {
+        if r.waits[i] != id { continue }
+        let what = r.whats[i]
+        swap(mut r.waits, i, len(r.waits) - 1)
+        swap(mut r.whats, i, len(r.whats) - 1)
+        pop(mut r.waits)
+        pop(mut r.whats)
+        return what
+    }
+    return ""
+}
+
+// ---- I passi
+
+// Il percorso visto dal progetto.
+fn short(path: str, cwd: str) -> str {
+    let here = text.replace(path, "\\", "/")
+    let root = text.replace(cwd, "\\", "/") + "/"
+    if len(here) > len(root) and text.lower(slice(here, 0, len(root))) == text.lower(root) { return slice(here, len(root), len(here)) }
+    // Fuori dalla cartella: la casa si scrive come nel terminale.
+    for name in ["HOME", "USERPROFILE"] {
+        let own_folder = env.env_var(name) else continue
+        let home = ui.full_path(own_folder)
+        if len(home) > 1 and starts_with(here, home + "/") { return "~" + slice(here, len(home), len(here)) }
+    }
+    return here
+}
+
+fn full(path: str, cwd: str) -> str {
+    let p = text.replace(path, "\\", "/")
+    if starts_with(p, "/") or (len(p) > 1 and p[1] == ':') { return p }
+    return text.replace(cwd, "\\", "/") + "/" + p
+}
+
+fn find_step(m: Reply, key: str) -> i64 {
+    if key == "" { return -1 }
+    var i = len(m.steps) - 1
+    while i >= 0 {
+        if m.steps[i].key == key { return i }
+        i -= 1
+    }
+    return -1
+}
+
+fn add_step(m: mut Reply, s: own Step) -> i64 {
+    settle(mut m)
+    push(mut m.steps, s)
+    return len(m.steps) - 1
+}
+
+// Il testo detto prima di un passo è un pensiero ad alta voce: la risposta è l'ultimo.
+fn settle(m: mut Reply) {
+    let said = trim(m.body)
+    m.body = ""
+    if said == "" { return }
+    var s = new_step("say", "", said, "", "")
+    s.state = 1
+    push(mut m.steps, s)
+}
+
+// Quanto si tiene di ciò che uno strumento ha risposto.
+fn most() -> i64 {
+    return 6000
+}
+
+fn clipped(s: str) -> str {
+    if len(s) <= most() { return s }
+    var end = most()
+    while end > 0 and s[end] >= 128 and s[end] < 192 { end -= 1 }
+    return slice(s, 0, end) + "\n…"
+}
+
+fn finish(m: mut Reply, key: str, good: bool, more: str) {
+    let i = find_step(m, key)
+    if i < 0 { return }
+    if m.steps[i].state == 0 { m.steps[i].took = time.now_ms() - m.steps[i].began }
+    if m.steps[i].state != 3 {
+        m.steps[i].state = 1
+        if not good { m.steps[i].state = 2 }
+    }
+    if len(more) > 0 { m.steps[i].more = clipped(more) }
+}
+
+// Il pensiero comincia, cresce e finisce.
+fn think(m: mut Reply, piece: str) {
+    let last = len(m.steps) - 1
+    var fresh = true
+    if last >= 0 { fresh = m.steps[last].kind != "think" or m.steps[last].state != 0 or trim(m.body) != "" }
+    if fresh {
+        let k = add_step(mut m, new_step("think", "", "", "", ""))
+        m.steps[k].about = piece
+        return
+    }
+    m.steps[last].about = m.steps[last].about + piece
+}
+
+fn thought(m: mut Reply) {
+    for i in 0..len(m.steps) {
+        if m.steps[i].kind == "think" and m.steps[i].state == 0 {
+            m.steps[i].state = 1
+            m.steps[i].took = max(1, time.now_ms() - m.steps[i].began)
+        }
+    }
+}
+
+// Chiude tutto ciò che è rimasto aperto, alla fine di un turno.
+fn close_steps(m: mut Reply, good: bool) {
+    thought(mut m)
+    for i in 0..len(m.steps) {
+        if m.steps[i].state != 0 { continue }
+        m.steps[i].state = 1
+        if not good { m.steps[i].state = 2 }
+        m.steps[i].took = time.now_ms() - m.steps[i].began
+    }
+    m.asks = []
+    m.note = ""
+    m.body = trim(m.body)
+}
+
+fn drop_ask(m: mut Reply, id: str) {
+    var out: [Ask] = []
+    for a in m.asks {
+        if a.id != id { push(mut out, copy(a)) }
+    }
+    m.asks = out
+}
+
+// Riempie un passo con ciò che si sa dello strumento e di cosa gli è stato dato.
+fn describe(s: mut Step, name: str, cwd: str, d: json.Doc, given: i64) {
+    let t = tools.find(name)
+    s.tool = name
+    s.kind = t.kind
+    let path = word(d, given, "file_path") + word(d, given, "notebook_path")
+    if path != "" {
+        s.path = full(path, cwd)
+        s.about = short(path, cwd)
+        if name == "Write" {
+            let body = word(d, given, "content")
+            s.plus = text.count(body, "\n") + 1
+            // Un a capo in fondo non è una riga in più.
+            if body == "" or ends_with(body, "\n") { s.plus -= 1 }
+            s.minus = 0
+        } else if s.kind == "edit" {
+            let c = diff.compare(word(d, given, "old_string"), word(d, given, "new_string") + word(d, given, "new_source"), 0)
+            s.plus = c.plus
+            s.minus = c.minus
+        }
+        return
+    }
+    // Cercare uno strumento è una cosa sua: non serve sapere quale.
+    if name == "ToolSearch" {
+        s.about = t.about + ""
+        return
+    }
+    // Il primo campo che dice di cosa si tratta.
+    var about = ""
+    for key in ["command", "pattern", "query", "url", "skill", "subject", "description", "prompt", "message", "name", "title", "question", "path", "text", "keys", "task_id", "code"] {
+        if about == "" { about = word(d, given, key) }
+    }
+    if about == "" and t.own { about = t.about }
+    if t.kind == "studio" and about != t.about { about = t.about + " · " + about }
+    if about != "" { s.about = about }
+}
+
+// ---- Il codice che nasce
+
+// Comincia un file nuovo: da qui `feed` riceve il JSON dello strumento, a pezzi.
+fn birth(l: mut Live, key: str, tool: str) {
+    let n = l.serial + 1
+    l = no_live()
+    l.serial = n
+    l.key = key
+    l.done = false
+    l.edit = tool != "Write"
+}
+
+// Legge un altro pezzo di JSON. Si seguono solo i testi: il percorso, il testo vecchio e il
+// nuovo; il resto si salta.
+fn feed(l: mut Live, piece: str) {
+    l.raw = slice(l.raw, l.at, len(l.raw)) + piece
+    l.at = 0
+    var out = ""
+    while l.at < len(l.raw) {
+        let c = l.raw[l.at]
+        if l.inside == 0 {
+            // Tra una cosa e l'altra: conta solo una virgoletta che apre un nome o un testo.
+            if c == '"' { l.inside = 1 }
+            l.at += 1
+            continue
+        }
+        if l.inside == 3 {
+            // Dopo il nome: i due punti, poi un testo o un altro valore, che si salta.
+            if c == '"' {
+                l.inside = 2
+            } else if c != ':' and c != ' ' and c != '\n' {
+                l.inside = 0
+                continue
+            }
+            l.at += 1
+            continue
+        }
+        // Dentro un testo: 1 è il nome di un campo, 2 il suo valore.
+        if c == '"' {
+            l.at += 1
+            if l.inside == 1 {
+                l.name = out
+                l.inside = 3
+            } else {
+                keep(mut l, out)
+                l.name = ""
+                l.inside = 0
+            }
+            out = ""
+            continue
+        }
+        if c != '\\' {
+            // Un tratto senza segni speciali, tutto insieme.
+            var end = l.at
+            while end < len(l.raw) and l.raw[end] != '"' and l.raw[end] != '\\' { end += 1 }
+            out = out + slice(l.raw, l.at, end)
+            l.at = end
+            continue
+        }
+        // Un segno speciale può essere arrivato a metà.
+        if l.at + 1 >= len(l.raw) { break }
+        let e = l.raw[l.at + 1]
+        if e == 'u' {
+            if l.at + 6 > len(l.raw) { break }
+            var size = 6
+            // Le lettere fuori dal piano di base sono due pezzi di fila.
+            if l.raw[l.at + 2] == 'd' or l.raw[l.at + 2] == 'D' {
+                let half = l.raw[l.at + 3]
+                if half == '8' or half == '9' or half == 'a' or half == 'b' or half == 'A' or half == 'B' { size = 12 }
+            }
+            if l.at + size > len(l.raw) { break }
+            let d = json.parse("\"" + slice(l.raw, l.at, l.at + size) + "\"") else {
+                l.at += size
+                continue
+            }
+            out = out + (json.as_str(d, json.root(d)) else "")
+            l.at += size
+            continue
+        }
+        let plain_one = match e {
+            'n' => "\n"
+            't' => "\t"
+            'r' => ""
+            'b', 'f' => ""
+            else => chr(e)
+        }
+        out = out + plain_one
+        l.at += 2
+    }
+    if l.inside == 1 {
+        // Un nome a metà: si rilegge da capo la prossima volta.
+        l.raw = "\"" + out + slice(l.raw, l.at, len(l.raw))
+        l.at = 0
+        l.inside = 0
+        return
+    }
+    if l.inside == 2 { keep(mut l, out) }
+}
+
+// Mette un pezzo di testo nel campo che si sta leggendo.
+fn keep(l: mut Live, piece: str) {
+    if l.name == "file_path" or l.name == "notebook_path" {
+        l.path = l.path + piece
+    } else if l.name == "content" or l.name == "new_string" or l.name == "new_source" {
+        l.body = l.body + piece
+    } else if l.name == "old_string" {
+        l.old = l.old + piece
+    }
+}
+
+// Un file che arriva tutto insieme.
+fn whole_live(l: mut Live, key: str, path: str, old: str, body: str) {
+    birth(mut l, key, "Write")
+    l.path = path
+    l.body = body
+    l.old = old
+    l.edit = old != ""
+    l.done = true
+}
+
+// Quante righe in più e in meno.
+fn diff_of(old: str, fresh: str) -> [i64] {
+    let c = diff.compare(old, fresh, 0)
+    return [c.plus, c.minus]
+}

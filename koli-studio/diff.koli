@@ -1,0 +1,170 @@
+// Cosa è cambiato tra due testi, riga per riga: l'algoritmo di Myers, e la lista pronta da
+// mostrare, con le parti uguali lunghe ripiegate.
+struct Row {
+    // 0 uguale, 1 aggiunta, 2 tolta, 3 un tratto uguale ripiegato lungo `n`.
+    kind: i64,
+    old: i64,
+    fresh: i64,
+    n: i64,
+    body: str,
+}
+
+struct Change {
+    rows: [Row],
+    plus: i64,
+    minus: i64,
+}
+
+// Le mosse da `a` a `b`: 0 uguale, 1 aggiunta, 2 tolta.
+fn moves(a: [str], b: [str]) -> [i64] {
+    let n = len(a)
+    let m = len(b)
+    var head = 0
+    while head < n and head < m and a[head] == b[head] { head += 1 }
+    var tail = 0
+    while tail < n - head and tail < m - head and a[n - 1 - tail] == b[m - 1 - tail] { tail += 1 }
+    let rows = n - head - tail
+    let cols = m - head - tail
+    var out = array(head, 0)
+    let middle = shortest(a, b, head, rows, cols)
+    for step in middle { push(mut out, step) }
+    for _ in 0..tail { push(mut out, 0) }
+    return out
+}
+
+fn shortest(a: [str], b: [str], base: i64, n: i64, m: i64) -> [i64] {
+    var out: [i64] = []
+    let limit = min(n + m, 1200)
+    let shift = limit + 1
+    // La riga più lontana raggiunta su ogni diagonale, e com'era prima di ogni passo.
+    var far = array(limit * 2 + 3, 0)
+    var trail: [[i64]] = []
+    var found = -1
+    for d in 0..limit + 1 {
+        push(mut trail, copy(far))
+        var k = 0 - d
+        while k <= d {
+            var x = 0
+            if k == 0 - d or (k != d and far[shift + k - 1] < far[shift + k + 1]) {
+                x = far[shift + k + 1]
+            } else {
+                x = far[shift + k - 1] + 1
+            }
+            while x < n and x - k < m and x - k >= 0 and a[base + x] == b[base + x - k] { x += 1 }
+            far[shift + k] = x
+            if x >= n and x - k >= m {
+                found = d
+                break
+            }
+            k += 2
+        }
+        if found >= 0 { break }
+    }
+    if found < 0 {
+        // Troppo diversi: tutto tolto e tutto aggiunto.
+        for _ in 0..n { push(mut out, 2) }
+        for _ in 0..m { push(mut out, 1) }
+        return out
+    }
+    // Si torna indietro lungo la strada trovata.
+    var x = n
+    var y = m
+    var d = found
+    while d > 0 {
+        let k = x - y
+        var from = k - 1
+        if k == 0 - d or (k != d and trail[d][shift + k - 1] < trail[d][shift + k + 1]) { from = k + 1 }
+        let px = trail[d][shift + from]
+        let py = px - from
+        while x > px and y > py and not (x == px + 1 and from == k - 1 and y == py) and x - 1 >= 0 and y - 1 >= 0 and a[base + x - 1] == b[base + y - 1] {
+            push(mut out, 0)
+            x -= 1
+            y -= 1
+        }
+        if from == k + 1 {
+            push(mut out, 1)
+            y -= 1
+        } else {
+            push(mut out, 2)
+            x -= 1
+        }
+        d -= 1
+    }
+    while x > 0 and y > 0 {
+        push(mut out, 0)
+        x -= 1
+        y -= 1
+    }
+    var i = 0
+    var j = len(out) - 1
+    while i < j {
+        swap(mut out, i, j)
+        i += 1
+        j -= 1
+    }
+    return out
+}
+
+// Le righe di un testo: l'a capo in fondo chiude l'ultima, non ne comincia un'altra.
+fn rows_of(s: str) -> [str] {
+    var out = split(s, "\n")
+    if s == "" or ends_with(s, "\n") { pop(mut out) }
+    return out
+}
+
+// Confronta due testi tenendo `around` righe uguali attorno a ogni modifica.
+fn compare(old: str, fresh: str, around: i64) -> Change {
+    let a = rows_of(old)
+    let b = rows_of(fresh)
+    let steps = moves(a, b)
+    let n = len(steps)
+    // Quali righe uguali sono vicine a una modifica.
+    var near = array(n, false)
+    var last = -1000000
+    for i in 0..n {
+        if steps[i] != 0 { last = i }
+        near[i] = i - last <= around
+    }
+    last = 1000000000
+    var back = n - 1
+    while back >= 0 {
+        if steps[back] != 0 { last = back }
+        if last - back <= around { near[back] = true }
+        back -= 1
+    }
+    var out = Change(rows: [], plus: 0, minus: 0)
+    var x = 0
+    var y = 0
+    var i = 0
+    while i < n {
+        if steps[i] == 0 {
+            if near[i] {
+                push(mut out.rows, Row(kind: 0, old: x, fresh: y, n: 1, body: b[y]))
+                x += 1
+                y += 1
+                i += 1
+                continue
+            }
+            var run = 0
+            while i < n and steps[i] == 0 and not near[i] {
+                run += 1
+                i += 1
+            }
+            push(mut out.rows, Row(kind: 3, old: x, fresh: y, n: run, body: ""))
+            x += run
+            y += run
+            continue
+        }
+        if steps[i] == 1 {
+            push(mut out.rows, Row(kind: 1, old: x, fresh: y, n: 1, body: b[y]))
+            out.plus += 1
+            y += 1
+        } else {
+            push(mut out.rows, Row(kind: 2, old: x, fresh: y, n: 1, body: a[x]))
+            out.minus += 1
+            x += 1
+        }
+        i += 1
+    }
+    return out
+}

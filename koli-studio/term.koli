@@ -1,0 +1,463 @@
+// Un terminale vero dentro l'app: la shell gira nel ponte, qui si disegna lo schermo e si
+// traducono i tasti.
+use "ui.koli"
+use "field.koli"
+
+extern "desktop" {
+    fn term_open(cwd: str, cols: i64, rows: i64) -> i64!
+    fn term_busy(id: i64) -> bool
+    fn term_write(id: i64, data: str)
+    fn term_resize(id: i64, cols: i64, rows: i64)
+    fn term_scroll(id: i64, lines: i64)
+    fn term_close(id: i64)
+    fn term_snap(id: i64) -> i64
+    fn term_rows(id: i64) -> [str]
+    fn term_runs(id: i64) -> [i64]
+    fn term_state(id: i64) -> [i64]
+    fn term_title(id: i64) -> str
+}
+
+struct View {
+    id: i64,
+    cols: i64,
+    rows: i64,
+    // Lo schermo dell'ultima foto e la sua versione.
+    seen: i64,
+    lines: [str],
+    runs: [i64],
+    state: [i64],
+    // La selezione, in righe e colonne dello schermo; `picking` se c'è.
+    picking: bool,
+    r0: i64,
+    c0: i64,
+    r1: i64,
+    c1: i64,
+    // Ciò che resta di uno scorrimento più piccolo di una riga.
+    rest: f64,
+    // Un comando che aspetta la shell, e da quando la shell è pronta o si è aperta.
+    first: str,
+    ready: f64,
+    born: f64,
+    // Perché non c'è una shell, se non è partita.
+    why: str,
+}
+
+fn cell_w() -> f64 {
+    return 7.8
+}
+
+fn cell_h() -> f64 {
+    return 18.0
+}
+
+// Apre una shell in `cwd`; `first` è un comando da darle appena è pronta.
+fn open(cwd: str, first: str, w: f64, h: f64) -> View! {
+    let cols = max(20, to_i64((w - 28.0) / cell_w()))
+    let rows = max(4, to_i64((h - 20.0) / cell_h()))
+    let n = try term_open(cwd, cols, rows)
+    return View(
+        id: n, cols: cols, rows: rows, seen: 0, lines: [], runs: [], state: array(10, 0),
+        picking: false, r0: 0, c0: 0, r1: 0, c1: 0, rest: 0.0,
+        first: first, ready: 0.0, born: 0.0, why: ""
+    )
+}
+
+fn close(v: mut View) {
+    if v.id >= 0 { term_close(v.id) }
+    v.id = -1
+}
+
+// Se è libera di ricevere un comando.
+fn free(v: View) -> bool {
+    return v.id >= 0 and v.first == "" and not over_now(v) and not term_busy(v.id)
+}
+
+fn over_now(v: View) -> bool {
+    return v.id >= 0 and v.state[7] == 1
+}
+
+fn escape(s: str) -> str {
+    return chr(27) + s
+}
+
+// I byte che un tasto manda alla shell; niente se non ne manda.
+fn bytes_of(key: i64, mods: i64, modes: i64) -> str {
+    let shift = bit_and(mods, 1) == 1
+    let ctrl = bit_and(mods, 2) == 2
+    let alt = bit_and(mods, 4) == 4
+    var lead = "["
+    if bit_and(modes, 1) == 1 { lead = "O" }
+    if ctrl and not alt and key >= 'A' and key <= 'Z' { return chr(key - 64) }
+    if ctrl and key == 32 { return chr(0) }
+    if alt and not ctrl and key >= 'A' and key <= 'Z' { return escape(chr(key + 32)) }
+    // Con un modificatore le frecce lo dicono: ESC [ 1 ; n A.
+    let extra = 1 + mods
+    if mods != 0 and key >= 6 and key <= 11 {
+        return escape("[1;" + to_str(extra) + slice("DCABHF", key - 6, key - 5))
+    }
+    return match key {
+        1 => "\r"
+        2 => chr(27)
+        3 => back_of(ctrl)
+        4 => escape("[3~")
+        5 => tab_of(shift)
+        6 => escape(lead + "D")
+        7 => escape(lead + "C")
+        8 => escape(lead + "A")
+        9 => escape(lead + "B")
+        10 => escape(lead + "H")
+        11 => escape(lead + "F")
+        12 => escape("[5~")
+        13 => escape("[6~")
+        else => ""
+    }
+}
+
+fn back_of(ctrl: bool) -> str {
+    if ctrl { return chr(23) }
+    return chr(127)
+}
+
+fn tab_of(shift: bool) -> str {
+    if shift { return escape("[Z") }
+    return "\t"
+}
+
+// I sedici colori, scelti per stare bene sul fondo dell'app.
+fn basic(t: ui.Theme, n: i64) -> i64 {
+    if t.dark {
+        return match n {
+            0 => ui.hex("#3a3a42")
+            1 => t.bad
+            2 => t.good
+            3 => t.warn
+            4 => t.accent
+            5 => t.word
+            6 => t.kind
+            7 => ui.hex("#d4d4da")
+            8 => t.faint
+            9 => ui.hex("#ff9a9e")
+            10 => ui.hex("#97e6b8")
+            11 => ui.hex("#f5cf85")
+            12 => ui.hex("#b3d1ff")
+            13 => ui.hex("#dccbff")
+            14 => ui.hex("#a6e8e3")
+            else => ui.hex("#ffffff")
+        }
+    }
+    return match n {
+        0 => ui.hex("#18181b")
+        1, 9 => t.bad
+        2, 10 => t.good
+        3, 11 => t.warn
+        4, 12 => t.accent
+        5, 13 => t.word
+        6, 14 => t.kind
+        7 => ui.hex("#71717a")
+        8 => ui.hex("#a1a1aa")
+        else => ui.hex("#3f3f46")
+    }
+}
+
+fn color_of(t: ui.Theme, code: i64, plain: i64) -> i64 {
+    if code < 0 { return plain }
+    if code < 16 { return basic(t, code) }
+    if code < 232 {
+        // Un cubo di sei toni per lato.
+        let n = code - 16
+        return 4278190080 + tone(n / 36) * 65536 + tone(n / 6 % 6) * 256 + tone(n % 6)
+    }
+    if code < 256 {
+        let g = 8 + (code - 232) * 10
+        return 4278190080 + g * 65793
+    }
+    return 4278190080 + bit_and(code, 16777215)
+}
+
+fn tone(n: i64) -> i64 {
+    if n == 0 { return 0 }
+    return 55 + n * 40
+}
+
+fn look(v: mut View) {
+    let version = term_snap(v.id)
+    if version == v.seen { return }
+    v.seen = version
+    v.lines = term_rows(v.id)
+    v.runs = term_runs(v.id)
+    v.state = term_state(v.id)
+}
+
+// Ciò che si vede nel terminale, senza le righe vuote in fondo.
+fn text_of(v: mut View) -> str {
+    if v.id < 0 { return "" }
+    look(mut v)
+    var last = len(v.lines) - 1
+    while last >= 0 and trim(v.lines[last]) == "" { last -= 1 }
+    var out: [str] = []
+    for i in 0..last + 1 {
+        var row = v.lines[i] + ""
+        while ends_with(row, " ") { row = slice(row, 0, len(row) - 1) }
+        push(mut out, row)
+    }
+    return join(out, "\n")
+}
+
+// Una shell finita appena nata, senza dire niente: va raccontato, non fatto sparire.
+fn failed(u: ui.Ui, v: mut View) -> bool {
+    if v.why != "" { return true }
+    if not over_now(v) or u.now - v.born > 1500.0 { return false }
+    for row in v.lines {
+        if trim(row) != "" { return false }
+    }
+    v.why = "La shell si è chiusa subito."
+    return true
+}
+
+// Un comando dato prima che la shell mostri il suo invito si vedrebbe due volte.
+fn greet(u: mut ui.Ui, v: mut View) {
+    if v.first == "" { return }
+    var silent = true
+    for row in v.lines {
+        if trim(row) != "" { silent = false }
+    }
+    if not silent and v.ready == 0.0 { v.ready = u.now }
+    if (v.ready > 0.0 and u.now - v.ready > 90.0) or u.now - v.born > 4000.0 {
+        term_write(v.id, v.first + "\r")
+        v.first = ""
+    } else {
+        u.again = min(u.again, 30.0)
+    }
+}
+
+fn write(v: View, s: str) {
+    term_write(v.id, s)
+}
+
+fn paste(v: View, s: str) {
+    let body = join(split(s, "\n"), "\r")
+    if bit_and(v.state[8], 2) == 2 {
+        term_write(v.id, escape("[200~") + body + escape("[201~"))
+    } else {
+        term_write(v.id, body)
+    }
+}
+
+// Il testo scelto, riga per riga, senza gli spazi in fondo.
+fn picked(v: View) -> str {
+    var a = v.r0
+    var b = v.r1
+    var ca = v.c0
+    var cb = v.c1
+    if a > b or (a == b and ca > cb) {
+        a = v.r1
+        b = v.r0
+        ca = v.c1
+        cb = v.c0
+    }
+    var out: [str] = []
+    for r in a..min(b + 1, len(v.lines)) {
+        let row = v.lines[r]
+        var from = 0
+        var to = len(row)
+        if r == a { from = byte_of(row, ca) }
+        if r == b { to = byte_of(row, cb) }
+        var piece = slice(row, min(from, to), to)
+        while ends_with(piece, " ") { piece = slice(piece, 0, len(piece) - 1) }
+        push(mut out, piece)
+    }
+    return join(out, "\n")
+}
+
+fn byte_of(row: str, col: i64) -> i64 {
+    var i = 0
+    var c = 0
+    while i < len(row) and c < col {
+        i = field.after(row, i)
+        c += 1
+    }
+    return i
+}
+
+fn typing(u: mut ui.Ui, v: mut View) {
+    if len(u.typed) > 0 {
+        term_write(v.id, u.typed)
+        v.picking = false
+        u.typed = ""
+    }
+    let k = u.key
+    if k == 0 { return }
+    let ctrl = bit_and(u.mods, 2) == 2
+    let shift = bit_and(u.mods, 1) == 1
+    if ctrl and k == 'V' {
+        paste(v, ui.clipboard_text())
+        u.key = 0
+        return
+    }
+    if ctrl and k == 'C' and (v.picking or shift) {
+        if v.picking { ui.set_clipboard(picked(v)) }
+        v.picking = false
+        u.key = 0
+        return
+    }
+    if shift and (k == 12 or k == 13) {
+        var step = v.rows - 1
+        if k == 13 { step = 0 - step }
+        term_scroll(v.id, step)
+        u.key = 0
+        return
+    }
+    let data = bytes_of(k, u.mods, v.state[8])
+    if len(data) > 0 {
+        term_write(v.id, data)
+        v.picking = false
+        u.key = 0
+    }
+}
+
+fn show(u: mut ui.Ui, v: mut View, k: i64, x: f64, y: f64, w: f64, h: f64) {
+    if v.born == 0.0 { v.born = u.now }
+    if v.id >= 0 { look(mut v) }
+    if failed(u, mut v) {
+        ui.icon("terminal", x + w / 2.0, y + h / 2.0 - 24.0, 40.0, ui.alpha(u.t.ink, 0.14))
+        let wide = min(w - 48.0, ui.text_width(v.why, 0, 13.0) + 1.0)
+        ui.line_of(v.why, x + (w - wide) / 2.0, y + h / 2.0 + 20.0, wide, 0, 13.0, u.t.bad, u.t.card)
+        return
+    }
+    let cw = cell_w()
+    let ch = cell_h()
+    let cols = max(20, to_i64((w - 28.0) / cw))
+    let rows = max(4, to_i64((h - 20.0) / ch))
+    // Mentre un pannello si muove la misura cambia di continuo: si aspetta che si fermi.
+    if (cols != v.cols or rows != v.rows) and not u.moving and u.active == 0 {
+        v.cols = cols
+        v.rows = rows
+        v.picking = false
+        term_resize(v.id, cols, rows)
+    }
+    let here = ui.over(u, k, x, y, w, h)
+    if here { u.cursor = 2 }
+    if u.wheel != 0.0 and here and u.mods != 2 {
+        v.rest += u.wheel / ch
+        let step = to_i64(v.rest)
+        v.rest -= to_f64(step)
+        if bit_and(v.state[8], 8) == 8 {
+            // Un programma a tutto schermo si scorre con le frecce.
+            var arrow = bytes_of(9, 0, v.state[8])
+            if step > 0 { arrow = bytes_of(8, 0, v.state[8]) }
+            for _ in 0..abs(step) { term_write(v.id, arrow) }
+        } else if step != 0 {
+            term_scroll(v.id, step)
+        }
+        u.wheel = 0.0
+    }
+    let left = x + 16.0
+    let top = y + 12.0
+    let fresh = here and u.pressed
+    if ui.drag(mut u, k, x, y, w, h) {
+        let r = min(v.rows - 1, max(0, to_i64((u.my - top) / ch)))
+        let c = min(v.cols, max(0, to_i64((u.mx - left) / cw + 0.5)))
+        if fresh {
+            u.focus = k
+            u.blink = u.now
+            v.picking = false
+            v.r0 = r
+            v.c0 = c
+            v.r1 = r
+            v.c1 = c
+            if u.clicks > 1 and r < len(v.lines) {
+                let row = v.lines[r]
+                v.c0 = 0
+                v.c1 = v.cols
+                if u.clicks == 2 {
+                    // Una parola è ciò che sta tra due spazi: va bene per i percorsi.
+                    v.c0 = c
+                    v.c1 = c
+                    while v.c0 > 0 and byte_of(row, v.c0 - 1) < len(row) and row[byte_of(row, v.c0 - 1)] != ' ' { v.c0 -= 1 }
+                    while v.c1 < v.cols and byte_of(row, v.c1) < len(row) and row[byte_of(row, v.c1)] != ' ' { v.c1 += 1 }
+                }
+                v.picking = v.c1 > v.c0
+            }
+        } else if u.clicks == 1 and (r != v.r1 or c != v.c1) {
+            v.r1 = r
+            v.c1 = c
+            v.picking = v.r0 != r or v.c0 != c
+        }
+    }
+    if u.focus == k { typing(mut u, mut v) }
+    look(mut v)
+    greet(mut u, mut v)
+    let t = u.t
+    ui.clip(x, y, w, h)
+    if v.picking { show_picked(u, v, left, top) }
+    var i = 0
+    while i + 7 < len(v.runs) {
+        let r = v.runs[i]
+        let c = v.runs[i + 1]
+        let marks = v.runs[i + 7]
+        var front = color_of(t, v.runs[i + 5], t.ink)
+        var back = color_of(t, v.runs[i + 6], 0)
+        let strong = bit_and(marks, 1) == 1
+        if strong and v.runs[i + 5] >= 0 and v.runs[i + 5] < 8 { front = basic(t, v.runs[i + 5] + 8) }
+        if bit_and(marks, 2) == 2 { front = ui.mix(t.card, front, 0.6) }
+        if bit_and(marks, 8) == 8 {
+            let swap_color = front
+            front = back
+            if back == 0 { front = t.card }
+            back = swap_color
+        }
+        let px = left + to_f64(c) * cw
+        let py = top + to_f64(r) * ch
+        if back != 0 { ui.rect(px, py, to_f64(v.runs[i + 2]) * cw, ch, 0.0, back) }
+        if bit_and(marks, 16) == 16 {
+            for n in 0..v.runs[i + 2] { ui.sign(marks / 256, px + to_f64(n) * cw, py, cw, ch, front) }
+        } else if r < len(v.lines) {
+            var style = 3
+            if strong { style = 4 }
+            ui.write(slice(v.lines[r], v.runs[i + 3], v.runs[i + 4]), px, py + ch / 2.0, style, 13.0, front)
+            if bit_and(marks, 4) == 4 { ui.rect(px, py + ch - 3.0, to_f64(v.runs[i + 2]) * cw, 1.0, 0.0, ui.alpha(front, 0.7)) }
+        }
+        i += 8
+    }
+    if v.state[2] == 1 and v.state[7] == 0 {
+        let px = left + to_f64(v.state[1]) * cw
+        let py = top + to_f64(v.state[0]) * ch
+        if u.focus == k {
+            let since = u.now - u.blink
+            let turn = to_i64(since / 530.0)
+            if turn % 2 == 0 { ui.rect(px, py + 1.0, 2.0, ch - 2.0, 1.0, t.ink) }
+            u.again = min(u.again, to_f64(turn + 1) * 530.0 - since + 1.0)
+            ui.typing_at(px, py, ch)
+        } else {
+            ui.rect(px, py + 1.0, 2.0, ch - 2.0, 1.0, t.faint)
+        }
+    }
+    ui.unclip()
+    // Quanto si è risaliti, con una barra sottile.
+    if v.state[5] > 0 {
+        let total = to_f64(v.state[6] + v.rows)
+        let size = max(28.0, (h - 8.0) * to_f64(v.rows) / total)
+        let at = (h - 8.0 - size) * to_f64(v.state[6] - v.state[5]) / to_f64(max(1, v.state[6]))
+        ui.rect(x + w - 7.0, y + 4.0 + at, 4.0, size, 2.0, ui.alpha(t.ink, 0.18))
+    }
+}
+
+fn show_picked(u: ui.Ui, v: View, left: f64, top: f64) {
+    var a = v.r0
+    var b = v.r1
+    var ca = v.c0
+    var cb = v.c1
+    if a > b or (a == b and ca > cb) {
+        a = v.r1
+        b = v.r0
+        ca = v.c1
+        cb = v.c0
+    }
+    for r in a..b + 1 {
+        var from = 0
+        var to = v.cols
+        if r == a { from = ca }
+        if r == b { to = cb }
+        ui.rect(left + to_f64(from) * cell_w(), top + to_f64(r) * cell_h(), to_f64(to - from) * cell_w(), cell_h(), 0.0, u.t.select)
+    }
+}

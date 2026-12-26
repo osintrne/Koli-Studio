@@ -1,0 +1,851 @@
+// La casella dove si scrive, con la luce che le gira dentro, e tutto ciò che le sta attorno:
+// chi risponde, con che modello e quanto impegno, cosa può fare, con quali strumenti.
+use text
+use "ui.koli"
+use "field.koli"
+use "mark.koli"
+use "syntax.koli"
+use "agent.koli"
+use "tools.koli"
+use "commands.koli"
+use "find.koli"
+use "chat.koli"
+use "view.koli"
+
+struct Box {
+    // La lista che si apre scrivendo: 0 niente, 1 file, 2 comandi. `hits` sono i numeri di
+    // ciò che somiglia a quello che si è scritto.
+    popup: i64,
+    hits: [i64],
+    pick: i64,
+    roll: ui.Scroll,
+    commands: [commands.Command],
+    // Di quale servizio sono, e quanti ne aveva: per sapere se rifarli.
+    known: i64,
+    // Il menu dei modelli: a che pagina è (0 la scelta, 1 l'impegno, 2 i modelli) e di quale
+    // posto.
+    page: i64,
+    seat: i64,
+    models_roll: ui.Scroll,
+    tools_roll: ui.Scroll,
+    // Se si vede tutta la lista delle cose da fare.
+    all_todos: bool,
+}
+
+fn new() -> Box {
+    return Box(
+        popup: 0, hits: [], pick: 0, roll: ui.scroll(), commands: [], known: -1, page: 0, seat: 0,
+        models_roll: ui.scroll(), tools_roll: ui.scroll(), all_todos: false
+    )
+}
+
+// Il numero della casella per il fuoco e le animazioni.
+fn key() -> i64 {
+    return 9000000
+}
+
+fn learn(b: mut Box, c: chat.Chats, t: chat.Talk, koli: bool) {
+    let who = t.seats[0].who
+    let sign = who * 100000 + len(c.services[who].commands) * 2 + to_i64(ui.flag(koli))
+    if sign == b.known { return }
+    b.known = sign
+    b.commands = commands.all(c.services[who], who, koli)
+}
+
+// ---- Le liste che si aprono scrivendo
+
+// La parola che si sta scrivendo, dal suo inizio al cursore.
+fn word_start(f: field.Field) -> i64 {
+    var i = f.at
+    while i > 0 and f.body[i - 1] != ' ' and f.body[i - 1] != '\n' { i -= 1 }
+    return i
+}
+
+fn suggest(b: mut Box, f: field.Field, files: [str]) {
+    let was = b.popup
+    b.popup = 0
+    b.hits = []
+    let from = word_start(f)
+    let piece = slice(f.body, from, f.at)
+    if starts_with(piece, "@") {
+        b.hits = find.best(files, slice(piece, 1, len(piece)), 40)
+        if len(b.hits) > 0 { b.popup = 1 }
+    } else if starts_with(piece, "/") and from == 0 {
+        let query = slice(piece, 1, len(piece))
+        // Prima quelli che cominciano così, poi quelli che ci somigliano.
+        for i in 0..len(b.commands) {
+            if starts_with(b.commands[i].name, query) { push(mut b.hits, i) }
+        }
+        if query != "" {
+            for i in 0..len(b.commands) {
+                if starts_with(b.commands[i].name, query) { continue }
+                if text.contains(b.commands[i].name, query) or text.contains(text.lower(b.commands[i].about), query) { push(mut b.hits, i) }
+            }
+        }
+        if len(b.hits) > 0 { b.popup = 2 }
+    }
+    b.pick = 0
+    if was != b.popup or b.pick >= len(b.hits) { b.roll = ui.scroll() }
+    b.roll.to = 0.0
+}
+
+// Mette nella casella la riga scelta. Ritorna true se il comando si può già mandare: con Tab,
+// `only` è vero e si completa soltanto, per scriverci dopo qualcosa.
+fn choose(b: mut Box, f: mut field.Field, files: [str], only: bool) -> bool {
+    let k = b.hits[b.pick]
+    f.from = word_start(f)
+    field.remember(mut f, 0)
+    let kind = b.popup
+    b.popup = 0
+    if kind == 1 {
+        field.insert(mut f, "@" + files[k] + " ")
+        return false
+    }
+    let c = b.commands[k]
+    if not c.needs and not only {
+        field.insert(mut f, "/" + c.name)
+        return true
+    }
+    field.insert(mut f, "/" + c.name + " ")
+    return false
+}
+
+fn row_tall() -> f64 {
+    return 34.0
+}
+
+// La lista sopra la casella. Ritorna true se si sceglie una riga.
+fn popup(u: mut ui.Ui, b: mut Box, files: [str], x: f64, bottom: f64, w: f64) -> bool {
+    let n = len(b.hits)
+    let tall = row_tall()
+    let room = tall * to_f64(min(9, n))
+    let h = room + 12.0
+    let y = bottom - h
+    let k = key() + 1000
+    var done = false
+    ui.raise(mut u, x, y, w, h)
+    ui.sheet(u, x, y, w, h, 16.0)
+    ui.roll(mut u, mut b.roll, k, x, y + 6.0, w, room, to_f64(n) * tall)
+    ui.enter(mut u, x, y + 6.0, w, room)
+    for i in 0..n {
+        let y0 = y + 6.0 + to_f64(i) * tall - b.roll.at
+        if y0 + tall < y or y0 > y + h { continue }
+        let middle = y0 + tall / 2.0
+        if ui.press(mut u, k + 10 + i, x + 6.0, y0, w - 12.0, tall) {
+            b.pick = i
+            done = true
+        }
+        let here = ui.over(u, k + 10 + i, x + 6.0, y0, w - 12.0, tall)
+        ui.glow(mut u, k + 10 + i, x + 6.0, y0, w - 12.0, tall, 10.0, here or b.pick == i)
+        if b.popup == 1 {
+            file_row(u, files[b.hits[i]], x + 14.0, middle, w - 28.0, u.t.float)
+            continue
+        }
+        let c = b.commands[b.hits[i]]
+        ui.icon(c.icon, x + 26.0, middle, 17.0, u.t.soft)
+        var left = x + 46.0
+        ui.write(c.name, left, middle, 1, 13.0, u.t.ink)
+        left += ui.text_width(c.name, 1, 13.0) + 8.0
+        if c.hint != "" {
+            ui.write(c.hint, left, middle, 0, 12.5, u.t.faint)
+            left += ui.text_width(c.hint, 0, 12.5) + 8.0
+        }
+        let from = max(left + 8.0, x + w * 0.46)
+        ui.line_of(c.about, from, middle, x + w - 40.0 - from, 0, 12.5, u.t.soft, u.t.float)
+        // Chi si apre nel terminale si riconosce.
+        if c.way == "t" { ui.icon("terminal", x + w - 24.0, middle, 14.0, u.t.faint) }
+    }
+    ui.leave(mut u)
+    ui.bar(mut u, mut b.roll, k + 2, x, y + 6.0, w - 2.0, room, to_f64(n) * tall)
+    ui.lower(mut u)
+    return done
+}
+
+// Porta in vista la riga scelta con la tastiera.
+fn follow_pick(b: mut Box) {
+    let top = to_f64(b.pick) * row_tall()
+    let room = row_tall() * to_f64(min(9, len(b.hits)))
+    if top < b.roll.to { b.roll.to = top }
+    if top + row_tall() > b.roll.to + room { b.roll.to = top + row_tall() - room }
+}
+
+// Un file in una lista: icona, nome e cartella.
+fn file_row(u: ui.Ui, path: str, x: f64, y: f64, w: f64, back: i64) {
+    let slash = text.last_index_of(path, "/") else -1
+    let name = slice(path, slash + 1, len(path))
+    ui.icon(syntax.icon_of(path), x + 10.0, y, 16.0, u.t.leaf)
+    let wide = min(ui.text_width(name, 0, 13.0), w - 28.0)
+    ui.line_of(name, x + 28.0, y, wide + 1.0, 0, 13.0, u.t.ink, back)
+    let room = w - 28.0 - wide - 12.0
+    if slash > 0 and room > 40.0 { ui.line_of(slice(path, 0, slash), x + 40.0 + wide, y, room, 0, 12.0, u.t.faint, back) }
+}
+
+// ---- Le misure
+
+fn text_wide(w: f64) -> f64 {
+    return w - 36.0
+}
+
+fn high(t: mut chat.Talk, w: f64) -> f64 {
+    let rows = field.rows(mut t.box, 0, 14.0, text_wide(w))
+    var h = to_f64(min(9, rows)) * 22.0 + 16.0 + 50.0
+    if len(t.pins) > 0 { h += 72.0 }
+    return h
+}
+
+// Le cose da fare di adesso: quelle dell'ultima risposta.
+fn todos_of(t: chat.Talk) -> [agent.Todo] {
+    let last = len(t.messages) - 1
+    if last < 0 { return [] }
+    if t.messages[last].took >= 0 { return [] }
+    return copy(t.messages[last].reply.todos)
+}
+
+// Quanto sporge sopra la casella ciò che le sta dietro: la cartella, le cose da fare, la fila.
+fn above(b: Box, t: chat.Talk, fresh: bool) -> f64 {
+    if fresh { return 40.0 }
+    var h = to_f64(len(t.queue)) * 36.0
+    let todos = todos_of(t)
+    if len(todos) > 0 {
+        h += 36.0
+        if b.all_todos { h += to_f64(min(10, len(todos))) * 28.0 + 4.0 }
+    }
+    return h
+}
+
+// ---- La casella
+
+// La casella con il fondo in `bottom`. Ritorna true se si manda.
+fn show(u: mut ui.Ui, b: mut Box, c: mut chat.Chats, t: mut chat.Talk, x: f64, bottom: f64, w: f64, files: [str], projects: [str], here: i64) -> bool {
+    let k = key()
+    let fresh = c.now < 0
+    let h = high(mut t, w)
+    let top = bottom - h
+    // Chi scrive o incolla senza aver scelto dove, o con del testo scelto altrove, scrive qui.
+    let nowhere = u.top == 0 and (u.focus == 0 or u.focus == mark.holder())
+    if nowhere and (len(u.typed) > 0 or (u.key == 'V' and u.mods == 2)) { u.focus = k }
+    let focused = u.focus == k
+    let busy = chat.working(t)
+    if fresh {
+        folder_tab(mut u, x, top, projects, here)
+    } else {
+        behind(mut u, mut b, mut t, x, top, w)
+    }
+    var dark_part = 0.10
+    if u.t.dark { dark_part = 0.45 }
+    ui.shadow(x, top + 6.0, w, h, 16.0, 30.0, ui.alpha(0, dark_part))
+    let power = ui.ease_from(mut u, k + 1, 0.0, ui.flag(busy), 3.0)
+    ui.aura(x, top, w, h, 16.0, power, u.t.dark)
+    // Un'immagine copiata si attacca al messaggio.
+    if focused and u.key == 'V' and u.mods == 2 and ui.clipboard_text() == "" {
+        u.key = 0
+        ui.order(mut u, "paste", "", 0)
+    }
+    // Le liste che si aprono scrivendo prendono i tasti prima della casella.
+    if b.popup != 0 and focused {
+        let n = len(b.hits)
+        if ui.hit(mut u, 9, 0) {
+            b.pick = (b.pick + 1) % n
+            follow_pick(mut b)
+        }
+        if ui.hit(mut u, 8, 0) {
+            b.pick = (b.pick + n - 1) % n
+            follow_pick(mut b)
+        }
+        if ui.hit(mut u, 2, 0) { b.popup = 0 }
+        let accept = (u.key == 5 or u.key == 1) and u.mods == 0
+        if b.popup != 0 and accept {
+            let only = u.key == 5
+            u.key = 0
+            let ready = choose(mut b, mut t.box, files, only)
+            if ready { return true }
+        }
+    }
+    var line_top = top + 15.0
+    if len(t.pins) > 0 {
+        pins(mut u, mut t, x + 14.0, top + 14.0)
+        line_top += 72.0
+    }
+    let rows = to_f64(min(9, field.rows(mut t.box, 0, 14.0, text_wide(w))))
+    // Tutta la casella mette il cursore, non solo il testo.
+    if ui.over(u, k, x, top, w, h - 48.0) {
+        u.cursor = 2
+        if u.pressed and not ui.within(u.mx, u.my, x + 10.0, line_top - 6.0, w - 20.0, rows * 22.0 + 12.0) {
+            u.pressed = false
+            u.focus = k
+            u.blink = u.now
+        }
+    }
+    let done = field.show(mut u, mut t.box, k, x + 18.0, line_top, text_wide(w), rows * 22.0, 0, 14.0, 22.0)
+    if done == 1 { suggest(mut b, t.box, files) }
+    hint(u, b, t.box, x + 18.0, line_top)
+    let send = done == 2
+    let line = bottom - 26.0
+    left_side(mut u, mut b, mut c, mut t, x, line, files)
+    let sent = right_side(mut u, mut b, mut c, mut t, x, line, w, busy)
+    if b.popup != 0 and focused {
+        if popup(mut u, mut b, files, x, top - 8.0, w) {
+            let ready = choose(mut b, mut t.box, files, false)
+            if ready { return true }
+        }
+    }
+    return send or sent
+}
+
+// Cosa si può scrivere dopo un comando, in grigio.
+fn hint(u: ui.Ui, b: Box, f: field.Field, x: f64, y: f64) {
+    if not starts_with(f.body, "/") or not ends_with(f.body, " ") { return }
+    let at = commands.find(b.commands, slice(f.body, 1, len(f.body) - 1))
+    if at < 0 { return }
+    ui.write(b.commands[at].hint, x + ui.text_width(f.body, 0, 14.0) + 2.0, y + 11.0, 0, 14.0, u.t.faint)
+}
+
+// Le immagini e i file da mandare, con la croce per toglierli.
+fn pins(u: mut ui.Ui, t: mut chat.Talk, x: f64, y: f64) {
+    let k = key() + 300
+    var left = x
+    var gone = -1
+    for i in 0..len(t.pins) {
+        let p = t.pins[i]
+        var wide = 60.0
+        if p.pic >= 0 {
+            wide = min(110.0, max(60.0, 60.0 * p.w / max(1.0, p.h)))
+            ui.enter_plain(left, y, wide, 60.0)
+            let z = max(wide / p.w, 60.0 / p.h)
+            ui.picture(p.pic, left + (wide - p.w * z) / 2.0, y + (60.0 - p.h * z) / 2.0, p.w * z, p.h * z, 10.0)
+            ui.unclip()
+        } else {
+            let slash = text.last_index_of(p.path, "/") else -1
+            let name = slice(p.path, slash + 1, len(p.path))
+            wide = min(180.0, ui.text_width(name, 0, 12.5) + 44.0)
+            ui.rect(left, y, wide, 60.0, 12.0, ui.alpha(u.t.ink, 0.07))
+            ui.icon(syntax.icon_of(name), left + 20.0, y + 30.0, 17.0, u.t.leaf)
+            ui.line_of(name, left + 34.0, y + 30.0, wide - 44.0, 0, 12.5, u.t.ink, u.t.raised)
+        }
+        let near = ui.over(u, k + i, left, y, wide, 60.0) or ui.over(u, k + 100 + i, left + wide - 18.0, y - 2.0, 20.0, 20.0)
+        let lit = ui.ease_from(mut u, k + 200 + i, 0.0, ui.flag(near), 20.0)
+        if lit > 0.02 {
+            ui.dim(lit)
+            if ui.round_button(mut u, k + 100 + i, "close", left + wide - 8.0, y + 8.0, 9.0, u.t.ink, u.t.float) { gone = i }
+            ui.undim()
+        }
+        left += wide + 8.0
+    }
+    if gone < 0 { return }
+    var out: [chat.Pin] = []
+    for i in 0..len(t.pins) {
+        if i != gone { push(mut out, t.pins[i]) }
+    }
+    t.pins = out
+}
+
+// La cartella in cui nasce la conversazione, sopra la casella.
+fn folder_tab(u: mut ui.Ui, x: f64, top: f64, projects: [str], here: i64) {
+    let k = key() + 100
+    let middle = top - 20.0
+    var name = ""
+    if here >= 0 { name = projects[here] }
+    let wide = ui.text_width(name, 0, 13.0)
+    if ui.press(mut u, k, x + 4.0, middle - 14.0, wide + 60.0, 28.0) { ui.toggle_menu(mut u, k + 10) }
+    let near = ui.over(u, k, x + 4.0, middle - 14.0, wide + 60.0, 28.0) or u.menu == k + 10
+    ui.glow(mut u, k, x + 4.0, middle - 14.0, wide + 60.0, 28.0, 9.0, near)
+    let lit = ui.ease_from(mut u, k + 1, 0.0, ui.flag(near), 20.0)
+    let tone = ui.mix(u.t.soft, u.t.ink, lit)
+    ui.icon("folder", x + 20.0, middle, 17.0, tone)
+    ui.write(name, x + 36.0, middle, 0, 13.0, tone)
+    ui.icon("down", x + 48.0 + wide, middle, 15.0, tone)
+    var icons = array(len(projects), "folder")
+    var names = copy(projects)
+    push(mut icons, "folder-new")
+    push(mut names, "Scegli una cartella")
+    let chosen = ui.list(mut u, k + 10, x, middle - 20.0, 280.0, true, icons, names, [], here)
+    if chosen == len(projects) {
+        ui.order(mut u, "add-project", "", 0)
+    } else if chosen >= 0 {
+        ui.order(mut u, "project", "", chosen)
+    }
+}
+
+// Ciò che spunta da dietro la casella: le cose da fare e i messaggi in fila.
+fn behind(u: mut ui.Ui, b: mut Box, t: mut chat.Talk, x: f64, top: f64, w: f64) {
+    let k = key() + 600
+    let todos = todos_of(t)
+    let left = x + 12.0
+    let wide = w - 24.0
+    var at = top
+    if len(todos) > 0 {
+        var done = 0
+        var now_at = -1
+        for i in 0..len(todos) {
+            if todos[i].state >= 2 { done += 1 }
+            if todos[i].state == 1 and now_at < 0 { now_at = i }
+        }
+        if now_at < 0 {
+            for i in 0..len(todos) {
+                if todos[i].state == 0 and now_at < 0 { now_at = i }
+            }
+        }
+        var h = 36.0
+        if b.all_todos { h += to_f64(min(10, len(todos))) * 28.0 + 4.0 }
+        let shown = ui.ease_from(mut u, k, 0.0, h, 16.0)
+        let y = top - shown
+        ui.rect(left, y, wide, shown + 20.0, 14.0, u.t.raised)
+        ui.enter(mut u, left, y, wide, shown)
+        let middle = y + 18.0
+        if ui.press(mut u, k + 1, left, y, wide, 36.0) { b.all_todos = not b.all_todos }
+        ring(u, left + 22.0, middle, to_f64(done) / to_f64(len(todos)))
+        let label = to_str(done) + "/" + to_str(len(todos))
+        ui.write(label, left + 38.0, middle, 1, 12.5, u.t.ink)
+        if now_at >= 0 { ui.line_of(todos[now_at].name, left + 50.0 + ui.text_width(label, 1, 12.5), middle, wide - 130.0, 0, 13.0, u.t.soft, u.t.raised) }
+        let turn = ui.ease_from(mut u, k + 2, 0.0, ui.flag(b.all_todos), 20.0)
+        ui.icon_turned("up", left + wide - 20.0, middle, 16.0, u.t.faint, turn * 180.0)
+        for i in 0..min(10, len(todos)) {
+            let line = y + 36.0 + to_f64(i) * 28.0 + 14.0
+            if line > y + shown + 14.0 { break }
+            let d = todos[i]
+            if d.state >= 2 {
+                ui.icon("done", left + 22.0, line, 16.0, u.t.good)
+            } else if d.state == 1 {
+                ui.busy(u, left + 22.0, line)
+            } else {
+                ui.dot(left + 22.0, line, 5.0, ui.alpha(u.t.ink, 0.18))
+            }
+            var tone = u.t.soft
+            if d.state == 1 { tone = u.t.ink }
+            if d.state >= 2 { tone = u.t.faint }
+            ui.line_of(d.name, left + 40.0, line, wide - 60.0, 0, 13.0, tone, u.t.raised)
+        }
+        ui.leave(mut u)
+        at = y
+    } else {
+        ui.set_value(mut u, k, 0.0)
+    }
+    var gone = -1
+    for i in 0..len(t.queue) {
+        let y = at - 36.0 * to_f64(len(t.queue) - i)
+        ui.rect(left, y, wide, 32.0, 12.0, u.t.raised)
+        ui.icon("schedule", left + 20.0, y + 16.0, 15.0, u.t.faint)
+        ui.line_of(text.replace(t.queue[i], "\n", " "), left + 38.0, y + 16.0, wide - 76.0, 0, 13.0, u.t.soft, u.t.raised)
+        if ui.button_sized(mut u, k + 20 + i, "close", left + wide - 18.0, y + 16.0, 24.0, 14.0, u.t.faint) { gone = i }
+    }
+    if gone < 0 { return }
+    var out: [str] = []
+    for i in 0..len(t.queue) {
+        if i != gone { push(mut out, t.queue[i]) }
+    }
+    t.queue = out
+}
+
+// Quanto manca, come una torta: `part` da 0 a 1.
+fn ring(u: ui.Ui, x: f64, y: f64, part: f64) {
+    ui.dot(x, y, 7.0, ui.alpha(u.t.ink, 0.16))
+    ui.dot(x, y, 7.0 * part, u.t.good)
+}
+
+// ---- A sinistra: cosa mandare e cosa può fare
+
+fn mode_icon(mode: str) -> str {
+    return match mode {
+        "edit" => "edit"
+        "plan" => "plan"
+        "auto" => "auto"
+        "free" => "bolt"
+        else => "hand"
+    }
+}
+
+fn modes() -> [str] {
+    return ["ask", "edit", "plan", "auto", "free"]
+}
+
+fn left_side(u: mut ui.Ui, b: mut Box, c: mut chat.Chats, t: mut chat.Talk, x: f64, y: f64, files: [str]) {
+    let k = key() + 10
+    var at = x + 27.0
+    if ui.button_sized(mut u, k, "add", at, y, 30.0, 20.0, u.t.soft) { ui.order(mut u, "attach", "", 0) }
+    at += 34.0
+    let on_slash = ui.over(u, k + 1, at - 15.0, y - 15.0, 30.0, 30.0)
+    let warm = ui.ease_from(mut u, k + 6, 0.0, ui.flag(on_slash), 22.0)
+    ui.write("/", at - ui.text_width("/", 1, 17.0) / 2.0, y - 0.5, 1, 17.0, ui.mix(u.t.soft, u.t.ink, warm))
+    if ui.button_sized(mut u, k + 1, "", at, y, 30.0, 18.0, u.t.soft) {
+        u.focus = key()
+        if t.box.body == "" { field.set(mut t.box, "/") }
+        suggest(mut b, t.box, files)
+    }
+    at += 34.0
+    // Cosa può fare senza chiedere.
+    var tone = u.t.soft
+    if t.mode == "free" { tone = u.t.warn }
+    if ui.button_sized(mut u, k + 2, mode_icon(t.mode), at, y, 30.0, 18.0, tone) { ui.toggle_menu(mut u, k + 50) }
+    let list_x = at - 15.0
+    at += 34.0
+    // Gli strumenti, che ha solo Claude Code.
+    var claude_here = false
+    for s in t.seats {
+        if s.who == 0 { claude_here = true }
+    }
+    if claude_here {
+        var mark_tone = u.t.soft
+        if len(c.off) > 0 { mark_tone = u.t.warn }
+        if ui.button_sized(mut u, k + 3, "tools", at, y, 30.0, 18.0, mark_tone) { ui.toggle_menu(mut u, k + 70) }
+        tools_menu(mut u, mut b, mut c, k + 70, at - 15.0, y - 24.0)
+        at += 34.0
+    }
+    // Lo schermo: acceso, gli agenti possono guardarlo e usarlo.
+    var look = u.t.soft
+    if t.hand == 1 {
+        ui.rect(at - 15.0, y - 15.0, 30.0, 30.0, 9.0, ui.alpha(u.t.accent, 0.22))
+        look = u.t.accent
+    }
+    if ui.button_sized(mut u, k + 4, "click", at, y, 30.0, 18.0, look) {
+        if t.hand == 1 {
+            t.hand = 0
+        } else {
+            t.hand = 1
+        }
+    }
+    let names = ["Chiedi sempre", "Modifica i file", "Solo un piano", "Decide da solo", "Accesso completo"]
+    var icons: [str] = []
+    var now = 0
+    let all = modes()
+    for i in 0..5 {
+        push(mut icons, mode_icon(all[i]))
+        if all[i] == t.mode { now = i }
+    }
+    let chosen = ui.list(mut u, k + 50, list_x, y - 24.0, 220.0, true, icons, names, [], now)
+    if chosen >= 0 { t.mode = all[chosen] + "" }
+}
+
+// Tutti gli strumenti di Claude Code, da accendere e spegnere.
+fn tools_menu(u: mut ui.Ui, b: mut Box, c: mut chat.Chats, k: i64, x: f64, bottom: f64) {
+    if u.menu != k {
+        ui.set_value(mut u, k, 0.0)
+        return
+    }
+    let all = tools.all()
+    let tall = 38.0
+    let w = 380.0
+    let room = min(tall * 10.0, bottom - 70.0)
+    let h = room + 16.0
+    let born = ui.ease_from(mut u, k, 0.0, 1.0, 22.0)
+    let y = bottom - h + (1.0 - born) * 8.0
+    ui.raise(mut u, x, bottom - h, w, h)
+    if ui.hit(mut u, 2, 0) { u.menu = 0 }
+    ui.dim(born)
+    ui.sheet(u, x, y, w, h, 16.0)
+    let size = to_f64(len(all)) * tall
+    ui.roll(mut u, mut b.tools_roll, k + 1, x, y + 8.0, w, room, size)
+    ui.enter(mut u, x, y + 8.0, w, room)
+    for i in 0..len(all) {
+        let y0 = y + 8.0 + to_f64(i) * tall - b.tools_roll.at
+        if y0 + tall < y or y0 > y + h { continue }
+        let middle = y0 + tall / 2.0
+        let at = index_of(c.off, all[i].name) else -1
+        let on = at < 0
+        let key_of = ui.id(9001, i * 10)
+        var flip = ui.press(mut u, key_of, x + 6.0, y0, w - 64.0, tall)
+        let here = ui.over(u, key_of, x + 6.0, y0, w - 64.0, tall)
+        ui.glow(mut u, key_of, x + 6.0, y0, w - 12.0, tall, 10.0, here)
+        var tone = u.t.soft
+        var ink = u.t.ink
+        if not on {
+            tone = u.t.faint
+            ink = u.t.faint
+        }
+        ui.icon(all[i].icon, x + 26.0, middle, 17.0, tone)
+        ui.write(all[i].name, x + 46.0, middle, 1, 13.0, ink)
+        let left = x + 54.0 + ui.text_width(all[i].name, 1, 13.0)
+        ui.line_of(all[i].about, left, middle, x + w - 60.0 - left, 0, 12.0, u.t.faint, u.t.float)
+        if ui.switch(mut u, key_of + 1, x + w - 32.0, middle, on) { flip = true }
+        if flip {
+            if on {
+                push(mut c.off, all[i].name + "")
+            } else {
+                swap(mut c.off, at, len(c.off) - 1)
+                pop(mut c.off)
+            }
+        }
+    }
+    ui.leave(mut u)
+    ui.bar(mut u, mut b.tools_roll, k + 2, x, y + 8.0, w - 2.0, room, size)
+    ui.undim()
+    ui.lower(mut u)
+}
+
+// ---- A destra: chi risponde
+
+fn level_name(level: str) -> str {
+    return match level {
+        "none" => "Nessuno"
+        "minimal" => "Minimo"
+        "low" => "Basso"
+        "medium" => "Medio"
+        "high" => "Alto"
+        "xhigh" => "Molto alto"
+        "max" => "Max"
+        "ultra" => "Ultra"
+        "persistent" => "Persistente"
+        else => level + ""
+    }
+}
+
+// Il nome del modello di un posto, o quello del servizio se decide lui.
+fn model_name(c: chat.Chats, s: agent.Seat) -> str {
+    let at = chat.model_of(c, s)
+    if at >= 0 { return c.services[s.who].models[at].name + "" }
+    return c.services[s.who].name + ""
+}
+
+fn right_side(u: mut ui.Ui, b: mut Box, c: mut chat.Chats, t: mut chat.Talk, x: f64, y: f64, w: f64, busy: bool) -> bool {
+    let k = key() + 200
+    let ready = trim(t.box.body) != "" or busy
+    let on = ui.ease_from(mut u, k, 0.0, ui.flag(ready), 20.0)
+    let cx = x + w - 27.0
+    var send = false
+    let writing = trim(t.box.body) != ""
+    if ui.press(mut u, k + 1, cx - 16.0, y - 16.0, 32.0, 32.0) and ready {
+        if busy and not writing {
+            ui.order(mut u, "halt", "", 0)
+        } else {
+            send = true
+        }
+    }
+    let near = ui.over(u, k + 1, cx - 16.0, y - 16.0, 32.0, 32.0)
+    let warm = ui.ease_from(mut u, k + 2, 0.0, ui.flag(near and ready), 20.0)
+    var ink = u.t.ink
+    if u.t.dark { ink = ui.hex("#ffffff") }
+    ui.dot(cx, y, 16.0, ui.alpha(ink, 0.10 + 0.90 * on - 0.12 * warm * on))
+    var look = "send"
+    if busy and not writing { look = "stop" }
+    var front = ui.mix(u.t.faint, u.t.frame, on)
+    ui.icon(look, cx, y, 18.0, front)
+    // I posti, da destra verso sinistra.
+    var right = cx - 24.0
+    var i = len(t.seats) - 1
+    while i >= 0 {
+        right -= seat_pill(mut u, mut b, mut c, mut t, i, right, y, w)
+        i -= 1
+    }
+    if len(t.seats) == 1 and w > 460.0 {
+        // Un secondo agente, di un altro servizio.
+        if ui.button_sized(mut u, k + 3, "pair", right - 15.0, y, 30.0, 18.0, u.t.soft) { ui.toggle_menu(mut u, k + 60) }
+        var icons: [str] = []
+        var names: [str] = []
+        var whos: [i64] = []
+        for j in 0..3 {
+            if j == t.seats[0].who { continue }
+            push(mut icons, c.services[j].logo + "")
+            push(mut names, c.services[j].name + "")
+            push(mut whos, j)
+        }
+        let chosen = ui.list(mut u, k + 60, right - 190.0, y - 24.0, 190.0, true, icons, names, [], -1)
+        if chosen >= 0 { chat.pair_up(c, mut t, whos[chosen]) }
+    }
+    return send
+}
+
+// Un posto: logo, modello e impegno. Ritorna quanto è largo.
+fn seat_pill(u: mut ui.Ui, b: mut Box, c: mut chat.Chats, t: mut chat.Talk, at: i64, right: f64, y: f64, w: f64) -> f64 {
+    let k = key() + 400 + at * 30
+    let s = t.seats[at]
+    let name = model_name(c, s)
+    let level = level_name(s.level)
+    // Se lo spazio è poco resta il logo.
+    let room = w / to_f64(len(t.seats)) - 40.0
+    let full = room > 280.0
+    let some = room > 190.0
+    var wide = 44.0
+    if some { wide += ui.text_width(name, 0, 13.0) + 6.0 }
+    if full and level != "" { wide += ui.text_width(level, 0, 13.0) + 6.0 }
+    let left = right - wide
+    if ui.press(mut u, k, left, y - 15.0, wide, 30.0) {
+        b.page = 0
+        b.seat = at
+        ui.toggle_menu(mut u, k + 10)
+    }
+    let near = ui.over(u, k, left, y - 15.0, wide, 30.0) or u.menu == k + 10
+    ui.glow(mut u, k, left, y - 15.0, wide, 30.0, 9.0, near)
+    let lit = ui.ease_from(mut u, k + 1, 0.0, ui.flag(near), 20.0)
+    let tone = ui.mix(u.t.soft, u.t.ink, lit)
+    var ink = u.t.ink
+    if c.services[s.who].path == "" { ink = u.t.faint }
+    ui.icon(c.services[s.who].logo, left + 16.0, y, 16.0, ink)
+    var from = left + 30.0
+    if some {
+        ui.write(name, from, y, 0, 13.0, u.t.ink)
+        from += ui.text_width(name, 0, 13.0) + 6.0
+    }
+    if full and level != "" {
+        ui.write(level, from, y, 0, 13.0, u.t.faint)
+        from += ui.text_width(level, 0, 13.0) + 6.0
+    }
+    ui.icon("down", from + 4.0, y, 15.0, tone)
+    if u.menu == k + 10 { model_menu(mut u, mut b, mut c, mut t, at, k + 10, right, y - 24.0) }
+    if u.menu != k + 10 { ui.set_value(mut u, k + 10, 0.0) }
+    return wide + 2.0
+}
+
+// Il menu di un posto: il servizio, il modello di adesso, l'impegno e gli altri modelli.
+fn model_menu(u: mut ui.Ui, b: mut Box, c: mut chat.Chats, t: mut chat.Talk, at: i64, k: i64, right: f64, bottom: f64) {
+    let who = t.seats[at].who
+    let models = copy(c.services[who].models)
+    let now = chat.model_of(c, t.seats[at])
+    var levels: [str] = []
+    if now >= 0 { levels = copy(models[now].levels) }
+    if now < 0 and len(models) > 0 { levels = copy(models[0].levels) }
+    var paid = false
+    for m in models {
+        if m.credits { paid = true }
+    }
+    let w = 320.0
+    // Quanto è alta ogni pagina.
+    var tall = 64.0 + 40.0 + 14.0
+    if now >= 0 { tall = 64.0 + 54.0 + 40.0 + 14.0 }
+    if len(levels) > 0 { tall += 40.0 }
+    if paid { tall += 62.0 }
+    if len(models) == 0 { tall = 78.0 }
+    if b.page == 1 { tall = 44.0 + to_f64(len(levels)) * 36.0 + 12.0 }
+    let list_room = min(to_f64(len(models)) * 36.0, max(180.0, min(436.0, bottom - 130.0)))
+    if b.page == 2 { tall = 44.0 + list_room + 12.0 }
+    let born = ui.ease_from(mut u, k, 0.0, 1.0, 22.0)
+    let h = ui.ease_from(mut u, k + 1, tall, tall, 24.0)
+    let x = right - w
+    let y = bottom - h + (1.0 - born) * 8.0
+    ui.raise(mut u, x, bottom - max(h, tall), w, max(h, tall))
+    if ui.hit(mut u, 2, 0) {
+        if b.page == 0 {
+            u.menu = 0
+        } else {
+            b.page = 0
+        }
+    }
+    ui.dim(born)
+    ui.sheet(u, x, y, w, h, 18.0)
+    ui.enter(mut u, x, y, w, h)
+    let slide = ui.ease_from(mut u, k + 2, 0.0, ui.flag(b.page != 0), 22.0)
+    if b.page == 0 {
+        ui.dim(1.0 - slide)
+        menu_first(mut u, mut b, mut c, mut t, at, k, x - slide * 40.0, y, w, now, len(levels) > 0, paid)
+        ui.undim()
+    } else {
+        ui.dim(slide)
+        let left = x + (1.0 - slide) * 40.0
+        // Indietro.
+        if ui.button_sized(mut u, k + 3, "back", left + 26.0, y + 24.0, 30.0, 17.0, u.t.soft) { b.page = 0 }
+        if b.page == 1 {
+            for i in 0..len(levels) {
+                if menu_row(mut u, k + 40 + i, left, y + 44.0 + to_f64(i) * 36.0, w, 36.0, level_name(levels[i]), t.seats[at].level == levels[i]) {
+                    t.seats[at].level = levels[i] + ""
+                    c.tastes[who] = t.seats[at]
+                    b.page = 0
+                }
+            }
+        } else {
+            let size = to_f64(len(models)) * 36.0
+            ui.roll(mut u, mut b.models_roll, k + 4, left, y + 44.0, w, list_room, size)
+            ui.enter(mut u, left, y + 44.0, w, list_room)
+            for i in 0..len(models) {
+                let y0 = y + 44.0 + to_f64(i) * 36.0 - b.models_roll.at
+                if menu_row(mut u, k + 60 + i, left, y0, w, 36.0, models[i].name, now == i) {
+                    t.seats[at].model = models[i].id + ""
+                    // Un impegno che quel modello non ha diventa il più alto che ha.
+                    let n = len(models[i].levels)
+                    if n == 0 { t.seats[at].level = "" }
+                    if n > 0 and (index_of(models[i].levels, t.seats[at].level) else -1) < 0 { t.seats[at].level = models[i].levels[min(n - 1, 2)] + "" }
+                    c.tastes[who] = t.seats[at]
+                    b.page = 0
+                }
+                if models[i].credits {
+                    let from = left + 32.0 + ui.text_width(models[i].name, 0, 14.0)
+                    let label = "Richiede crediti di utilizzo"
+                    let wide = ui.text_width(label, 1, 11.5) + 32.0
+                    ui.rect(from, y0 + 8.0, wide, 20.0, 10.0, ui.alpha(u.t.ink, 0.09))
+                    ui.icon("info", from + 13.0, y0 + 18.0, 13.0, u.t.soft)
+                    ui.write(label, from + 23.0, y0 + 18.0, 1, 11.5, u.t.soft)
+                }
+            }
+            ui.leave(mut u)
+            ui.bar(mut u, mut b.models_roll, k + 6, left, y + 44.0, w - 2.0, list_room, size)
+        }
+        ui.undim()
+    }
+    ui.leave(mut u)
+    ui.undim()
+    ui.lower(mut u)
+}
+
+fn menu_row(u: mut ui.Ui, k: i64, x: f64, y: f64, w: f64, h: f64, name: str, on: bool) -> bool {
+    let done = ui.press(mut u, k, x + 6.0, y, w - 12.0, h)
+    let here = ui.over(u, k, x + 6.0, y, w - 12.0, h)
+    ui.glow(mut u, k, x + 6.0, y, w - 12.0, h, 10.0, here)
+    ui.write(name, x + 20.0, y + h / 2.0, 0, 14.0, u.t.ink)
+    if on { ui.icon("check", x + w - 26.0, y + h / 2.0, 17.0, u.t.accent) }
+    return done
+}
+
+fn menu_first(u: mut ui.Ui, b: mut Box, c: mut chat.Chats, t: mut chat.Talk, at: i64, k: i64, x: f64, y: f64, w: f64, now: i64, leveled: bool, paid: bool) {
+    // I tre servizi, con i loro loghi.
+    let who = t.seats[at].who
+    for i in 0..3 {
+        let cx = x + 34.0 + to_f64(i) * 48.0
+        let cy = y + 34.0
+        if ui.press(mut u, k + 20 + i, cx - 21.0, cy - 21.0, 42.0, 42.0) { chat.choose(c, mut t, at, i) }
+        let here = ui.over(u, k + 20 + i, cx - 21.0, cy - 21.0, 42.0, 42.0)
+        let on = ui.ease_from(mut u, k + 30 + i, ui.flag(i == who), ui.flag(i == who), 20.0)
+        ui.glow(mut u, k + 20 + i, cx - 21.0, cy - 21.0, 42.0, 42.0, 12.0, here and i != who)
+        if on > 0.01 { ui.rect(cx - 21.0, cy - 21.0, 42.0, 42.0, 12.0, ui.alpha(u.t.ink, 0.10 * on)) }
+        var tone = ui.mix(u.t.faint, u.t.ink, on)
+        if c.services[i].path == "" { tone = ui.alpha(tone, 0.45) }
+        ui.icon(c.services[i].logo, cx, cy, 21.0, tone)
+    }
+    if at == 1 {
+        if ui.button_sized(mut u, k + 5, "close", x + w - 32.0, y + 34.0, 30.0, 17.0, u.t.faint) {
+            chat.split_up(mut t)
+            u.menu = 0
+            return
+        }
+    }
+    var line = y + 64.0
+    if now >= 0 {
+        let m = c.services[who].models[now]
+        ui.write(m.name, x + 20.0, line + 16.0, 0, 14.0, u.t.ink)
+        ui.icon("check", x + w - 26.0, line + 16.0, 17.0, u.t.accent)
+        ui.line_of(m.about, x + 20.0, line + 36.0, w - 40.0, 0, 12.5, u.t.soft, u.t.float)
+        line += 54.0
+    }
+    if leveled {
+        let done = ui.press(mut u, k + 10, x + 6.0, line, w - 12.0, 40.0)
+        let here = ui.over(u, k + 10, x + 6.0, line, w - 12.0, 40.0)
+        ui.glow(mut u, k + 10, x + 6.0, line, w - 12.0, 40.0, 10.0, here)
+        ui.write("Impegno", x + 20.0, line + 20.0, 0, 14.0, u.t.ink)
+        let level = t.seats[at].level + ""
+        let label = level_name(level)
+        var from = x + w - 40.0 - ui.text_width(label, 0, 13.0)
+        if level == "max" or level == "ultra" {
+            // Costa di più: come nell'app di Claude, un triangolo lo ricorda.
+            ui.icon("warning", x + w - 46.0, line + 20.0, 15.0, u.t.warn)
+            from -= 18.0
+        }
+        ui.write(label, from, line + 20.0, 0, 13.0, u.t.soft)
+        ui.icon("right", x + w - 26.0, line + 20.0, 16.0, u.t.faint)
+        if done { b.page = 1 }
+        line += 40.0
+    }
+    if len(c.services[who].models) > 0 {
+        let done = ui.press(mut u, k + 11, x + 6.0, line, w - 12.0, 40.0)
+        let here = ui.over(u, k + 11, x + 6.0, line, w - 12.0, 40.0)
+        ui.glow(mut u, k + 11, x + 6.0, line, w - 12.0, 40.0, 10.0, here)
+        var label = "Altri modelli"
+        if now < 0 { label = "Modelli" }
+        ui.write(label, x + 20.0, line + 20.0, 0, 14.0, u.t.ink)
+        ui.icon("right", x + w - 26.0, line + 20.0, 16.0, u.t.faint)
+        if done {
+            b.page = 2
+            b.models_roll = ui.scroll()
+        }
+        line += 40.0
+    }
+    if paid {
+        let rows = ["Fable è incluso nei piani Max e Ultra oppure è", "disponibile con i crediti di utilizzo nel piano Pro."]
+        for i in 0..2 { ui.write(rows[i], x + 20.0, line + 18.0 + to_f64(i) * 18.0, 0, 12.0, u.t.faint) }
+    }
+}

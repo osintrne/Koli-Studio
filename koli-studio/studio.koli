@@ -1,0 +1,1297 @@
+// Lo studio come lo vedono gli agenti: un server MCP con gli strumenti per creare sessioni e
+// scriverci, affidare lavori ad altri agenti, usare il browser, i pannelli e lo schermo.
+use fs
+use json
+use text
+use time
+use "ui.koli"
+use "agent.koli"
+use "claude.koli"
+use "engine.koli"
+use "chat.koli"
+use "panel.koli"
+use "term.koli"
+use "browser.koli"
+use "project.koli"
+
+extern "desktop" {
+    fn post_open() -> i64!
+    fn post_token() -> str
+    fn post_next() -> [str]
+    fn post_reply(id: i64, body: str)
+    fn write_secret(path: str, body: str) -> !
+    fn screens() -> [i64]
+    fn screen_look(id: i64, x: i64, y: i64, w: i64, h: i64) -> i64!
+    fn hand_go(x: i64, y: i64) -> !
+    fn hand_button(which: i64, down: bool) -> !
+    fn hand_wheel(dx: i64, dy: i64) -> !
+    fn hand_press(name: str, down: bool) -> !
+    fn hand_say(words: str) -> !
+    fn hand_at() -> [i64]
+    fn hand_escape() -> bool
+}
+
+// Una chiamata che non si può chiudere subito.
+struct Debt {
+    // Il numero della chiamata, e quello scritto dall'agente nel suo messaggio.
+    post: i64,
+    rpc: str,
+    kind: str,
+    // La conversazione da cui viene e quella che riguarda.
+    from: str,
+    talk: str,
+    seat: i64,
+    // Quando scade, in millisecondi dello studio; zero mai.
+    until: f64,
+    stage: i64,
+    // La richiesta al browser che si aspetta, e ciò che si è raccolto fin qui.
+    call: i64,
+    name: str,
+    args: str,
+    note: str,
+    // Se chi usa lo studio ha già detto di sì.
+    ok: bool,
+}
+
+struct Office {
+    port: i64,
+    token: str,
+    folder: str,
+    debts: [Debt],
+    // Chi sta usando lo schermo adesso, cosa sta facendo e da quando.
+    hands: str,
+    doing: str,
+    touched: f64,
+    // Quando l'agente stesso ha premuto Esc: quello non vuol dire basta.
+    own_escape: f64,
+    // L'ultima foto dello schermo: l'immagine, da dove è presa e quanto è rimpicciolita.
+    shot: i64,
+    shot_x: f64,
+    shot_y: f64,
+    shot_scale: f64,
+    // Le cartelle che chi usa lo studio ha aperto: un agente non esce da qui.
+    homes: [str],
+}
+
+fn new(folder: str) -> Office {
+    var o = Office(
+        port: 0, token: "", folder: folder, debts: [], hands: "", doing: "", touched: -100000.0, own_escape: -100000.0,
+        shot: -1, shot_x: 0.0, shot_y: 0.0, shot_scale: 1.0, homes: []
+    )
+    let port = post_open() else return o
+    o.port = port
+    o.token = post_token()
+    return o
+}
+
+// ---- Cosa si dice a un agente quando lo si accende
+
+fn guide(c: chat.Chats, t: chat.Talk, at: i64) -> str {
+    var out = "You are running inside koli studio, a desktop app on the user's computer. You work directly in the folder " + t.project
+    out = out + ": create, edit and run real files there, and stay inside it unless the user asks otherwise. "
+    out = out + "The user sees each file being written in a live panel and your steps in the chat, so do not paste whole files in your answers. "
+    out = out + "The MCP server named studio gives you extra tools: "
+    out = out + "session_list, session_create, session_send, session_read, session_wait and session_stop to open other agent sessions (Claude Code, Codex, Antigravity), write in them and read their answers; "
+    out = out + "agent_spawn to hand a task to a sub-agent and get its result; "
+    out = out + "browser_* to open and use web pages in the studio's own browser (use it to check the sites you build); "
+    out = out + "screen_* to look at the user's screen and use the mouse and keyboard, only when the task needs another app (the user is asked first); "
+    out = out + "studio_* to open files, panels and a terminal in the app, and studio_ask to ask the user something."
+    if len(t.seats) == 2 {
+        let other = c.services[t.seats[1 - at].who].name
+        out = out + " You are paired with " + other + ", which works in the same folder: partner_ask sends it a message and returns its answer. "
+        if at == 0 {
+            out = out + "You go first. Split the work when it helps, and when you finish " + other + " will check it."
+        } else {
+            out = out + "It goes first and you check and complete its work."
+        }
+    }
+    return out
+}
+
+// Tutto ciò che serve per accendere chi siede al posto `at` di `t`.
+fn setup(o: Office, c: chat.Chats, t: chat.Talk, at: i64) -> engine.Setup {
+    var off = ""
+    for name in c.off {
+        if off != "" { off = off + "," }
+        off = off + name
+    }
+    var s = engine.Setup(
+        cwd: t.project, mode: t.mode, off: off, port: o.port, token: o.token, from: t.id + "." + to_str(at),
+        post: "", guide: guide(c, t, at)
+    )
+    if o.port == 0 or t.seats[at].who != 0 { return s }
+    // Claude Code legge da un file dove trovare lo studio: la parola segreta resta lì.
+    let dir = o.folder + "/post"
+    fs.make_dir(dir) else return s
+    let path = dir + "/" + s.from + ".json"
+    let url = "http://127.0.0.1:" + to_str(o.port) + "/mcp/" + s.from
+    let body = "{\"mcpServers\":{\"studio\":{\"type\":\"http\",\"alwaysLoad\":true,\"url\":" + json.quote(url) + ",\"headers\":{\"Authorization\":\"Bearer " + o.token + "\"}}}}"
+    write_secret(path, body) else return s
+    s.post = path
+    return s
+}
+
+// Alla fine i file con la parola segreta si buttano: non serve più a niente.
+fn forget(o: Office) {
+    let dir = o.folder + "/post"
+    let names = ui.list_files(dir) else return
+    for name in names {
+        if ends_with(name, ".json") { fs.remove_file(dir + "/" + name) else continue }
+    }
+}
+
+// ---- La lista degli strumenti
+
+// Gli strumenti che servono di rado: Claude Code li carica solo quando gli vengono in mente.
+fn rare(name: str) -> bool {
+    if starts_with(name, "screen_") { return true }
+    return (index_of(["browser_console", "browser_script", "browser_key", "studio_theme", "studio_show", "session_stop"], name) else -1) >= 0
+}
+
+fn tool(name: str, about: str, props: str, need: str) -> str {
+    var more = ""
+    if rare(name) { more = "\"_meta\":{\"anthropic/alwaysLoad\":false}," }
+    return "{" + more + "\"name\":\"" + name + "\",\"description\":" + json.quote(about) + ",\"inputSchema\":{\"type\":\"object\",\"properties\":{" + props + "},\"required\":[" + need + "]}}"
+}
+
+fn text_of(name: str, about: str) -> str {
+    return "\"" + name + "\":{\"type\":\"string\",\"description\":" + json.quote(about) + "}"
+}
+
+fn number_of(name: str, about: str) -> str {
+    return "\"" + name + "\":{\"type\":\"number\",\"description\":" + json.quote(about) + "}"
+}
+
+fn tools_list(two: bool) -> str {
+    let who = "\"agent\":{\"type\":\"string\",\"enum\":[\"claude\",\"codex\",\"antigravity\"],\"description\":\"Which agent. Default: the same as you.\"}"
+    let how = who + "," + text_of("model", "Model id. Default: the last one the user chose.") + "," + text_of("effort", "Effort level, such as low, medium, high, xhigh or max.")
+    let xy = number_of("x", "Pixels from the left of the last screenshot.") + "," + number_of("y", "Pixels from the top of the last screenshot.")
+    let element = text_of("ref", "Element ref from browser_look, such as e12.") + "," + number_of("x", "Or a point, in page pixels.") + "," + number_of("y", "Or a point, in page pixels.")
+    let button = "\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]}"
+    var all = [
+        tool("session_list", "List the sessions open in the studio: id, title, agent, model, folder and state.", "", ""),
+        tool("session_create", "Create a new session in the studio, in the same folder as yours unless you give another, and optionally send its first message. Returns its id at once; use session_wait to get the answer.", how + "," + text_of("title", "Short title.") + "," + text_of("message", "First message, complete: the new agent knows nothing of this conversation.") + "," + text_of("folder", "Absolute path of the folder to work in."), ""),
+        tool("session_send", "Write a message in an existing session. Returns at once.", text_of("session", "Session id.") + "," + text_of("message", "The message."), "\"session\",\"message\""),
+        tool("session_read", "Read the latest messages and the state of a session.", text_of("session", "Session id.") + "," + number_of("last", "How many messages, default 4."), "\"session\""),
+        tool("session_wait", "Wait until a session has finished working and return its answer.", text_of("session", "Session id.") + "," + number_of("seconds", "Longest wait, default 1800."), "\"session\""),
+        tool("session_stop", "Stop what a session is doing.", text_of("session", "Session id."), "\"session\""),
+        tool("agent_spawn", "Hand a task to a sub-agent in its own session, wait for it and return its result. The task must be complete: the sub-agent does not see this conversation.", text_of("task", "What to do, with all the context it needs.") + "," + how, "\"task\""),
+        tool("studio_state", "What the studio is showing: folder, tabs, changed files, theme.", "", ""),
+        tool("studio_open", "Open a file of the project in the studio's editor.", text_of("path", "Path of the file.") + "," + number_of("line", "Line to show."), "\"path\""),
+        tool("studio_show", "Show a panel of the studio, or close them with none.", "\"panel\":{\"type\":\"string\",\"enum\":[\"files\",\"changes\",\"terminal\",\"browser\",\"live\",\"none\"]}", "\"panel\""),
+        tool("studio_terminal", "Run a command in the terminal the user sees in the studio, wait a little and return what is on screen. Good for servers that must stay up.", text_of("command", "The command.") + "," + number_of("seconds", "How long to wait before reading, default 3."), "\"command\""),
+        tool("studio_theme", "Switch the studio to the light or dark theme.", "\"theme\":{\"type\":\"string\",\"enum\":[\"light\",\"dark\"]}", "\"theme\""),
+        tool("studio_ask", "Ask the user a question with a few options and wait for the answer.", text_of("question", "The question.") + ",\"options\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"2 to 6 short options.\"}", "\"question\",\"options\""),
+        tool("browser_open", "Open an address in the studio's browser and return what is on the page. It works with localhost too.", text_of("url", "The address."), "\"url\""),
+        tool("browser_look", "Screenshot of the page and list of what can be clicked or filled in, each with a ref.", "", ""),
+        tool("browser_read", "All the text of the page.", "", ""),
+        tool("browser_click", "Click an element or a point of the page.", element + "," + button + "," + number_of("count", "2 for a double click."), ""),
+        tool("browser_type", "Type text in a field of the page.", text_of("text", "The text.") + "," + text_of("ref", "Field ref; without it, where the focus is.") + ",\"clear\":{\"type\":\"boolean\",\"description\":\"Empty the field first.\"},\"enter\":{\"type\":\"boolean\",\"description\":\"Press Enter at the end.\"}", "\"text\""),
+        tool("browser_key", "Press a key on the page, such as Enter, Escape, Tab, ArrowDown, PageDown.", text_of("key", "Key name."), "\"key\""),
+        tool("browser_scroll", "Scroll the page.", number_of("dy", "Pixels down; negative goes up.") + "," + number_of("dx", "Pixels right."), "\"dy\""),
+        tool("browser_script", "Run JavaScript in the page and return its value.", text_of("code", "An expression, or a function body with return."), "\"code\""),
+        tool("browser_dialog", "Answer the alert, confirm or prompt that the page has opened.", "\"accept\":{\"type\":\"boolean\"}," + text_of("text", "What to write in a prompt."), "\"accept\""),
+        tool("browser_console", "What the page has written in its console, errors included.", "", ""),
+        tool("screen_look", "Screenshot of the user's screen. Look before every action and use its pixels as coordinates.", number_of("screen", "Which screen, from 0."), ""),
+        tool("screen_click", "Click on the screen. Returns a new screenshot.", xy + "," + button + "," + number_of("count", "2 for a double click."), "\"x\",\"y\""),
+        tool("screen_move", "Move the pointer.", xy, "\"x\",\"y\""),
+        tool("screen_drag", "Drag from one point to another.", xy + "," + number_of("to_x", "Where to drop.") + "," + number_of("to_y", "Where to drop."), "\"x\",\"y\",\"to_x\",\"to_y\""),
+        tool("screen_scroll", "Turn the wheel over a point.", xy + "," + number_of("dy", "Notches down; negative goes up.") + "," + number_of("dx", "Notches right."), "\"x\",\"y\",\"dy\""),
+        tool("screen_type", "Type text with the keyboard, where the focus is.", text_of("text", "The text."), "\"text\""),
+        tool("screen_key", "Press a key or a combination, such as ctrl+s, alt+tab, enter, super.", text_of("keys", "The keys, joined by +."), "\"keys\""),
+    ]
+    if two { push(mut all, tool("partner_ask", "Send a message to the agent you are paired with, wait and return its answer.", text_of("message", "The message."), "\"message\"")) }
+    var out = ""
+    for t in all {
+        if out != "" { out = out + "," }
+        out = out + t
+    }
+    return "{\"tools\":[" + out + "]}"
+}
+
+// ---- Rispondere
+
+fn send_result(post: i64, rpc: str, result: str) {
+    post_reply(post, "{\"jsonrpc\":\"2.0\",\"id\":" + rpc + ",\"result\":" + result + "}")
+}
+
+fn say(post: i64, rpc: str, words: str) {
+    send_result(post, rpc, "{\"content\":[{\"type\":\"text\",\"text\":" + json.quote(words) + "}]}")
+}
+
+fn wrong(post: i64, rpc: str, words: str) {
+    send_result(post, rpc, "{\"content\":[{\"type\":\"text\",\"text\":" + json.quote(words) + "}],\"isError\":true}")
+}
+
+fn say_with(post: i64, rpc: str, words: str, picture: str) {
+    let image = "{\"type\":\"image\",\"mimeType\":\"image/jpeg\",\"data\":\"" + picture + "\"}"
+    send_result(post, rpc, "{\"content\":[" + image + ",{\"type\":\"text\",\"text\":" + json.quote(words) + "}]}")
+}
+
+fn state_word(t: chat.Talk) -> str {
+    if chat.asking(t) { return "waiting for the user" }
+    if chat.working(t) { return "working" }
+    return "idle"
+}
+
+fn named(c: chat.Chats, name: str, other: i64) -> i64 {
+    return match name {
+        "claude" => 0
+        "codex" => 1
+        "antigravity" => 2
+        else => other
+    }
+}
+
+// L'ultima risposta di una conversazione, come testo.
+fn last_answer(t: chat.Talk) -> str {
+    var i = len(t.messages) - 1
+    while i >= 0 {
+        if t.messages[i].who >= 0 {
+            let m = t.messages[i].reply
+            if m.failed != "" { return "The agent stopped with an error: " + m.failed }
+            if m.body == "" { return "(no text)" }
+            return m.body + ""
+        }
+        i -= 1
+    }
+    return "(nothing yet)"
+}
+
+// ---- Prendere le chiamate
+
+// Legge le chiamate arrivate. Ritorna true se ne è arrivata almeno una.
+fn serve(u: mut ui.Ui, o: mut Office, c: mut chat.Chats, talks: mut [chat.Talk], p: mut panel.Panel, work: project.Work, now: i64) -> bool {
+    var some = false
+    while true {
+        let call = post_next()
+        if len(call) == 0 { break }
+        some = true
+        let post = parse_i64(call[0]) else 0
+        let d = json.parse(call[2]) else {
+            post_reply(post, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"bad json\"}}")
+            continue
+        }
+        let top = json.root(d)
+        let rpc = agent.raw(d, top, "id")
+        let method = agent.word(d, top, "method")
+        let params = agent.child(d, top, "params")
+        // Chi chiama: la conversazione e il posto.
+        let cut = index_of(call[1], ".") else len(call[1])
+        let from = slice(call[1], 0, cut)
+        let seat = parse_i64(slice(call[1], min(cut + 1, len(call[1])), len(call[1]))) else 0
+        let k = chat.find_talk(talks, from)
+        if method == "initialize" {
+            var version = agent.word(d, params, "protocolVersion")
+            if version == "" { version = "2025-06-18" }
+            send_result(post, rpc, "{\"protocolVersion\":" + json.quote(version) + ",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"studio\",\"title\":\"koli studio\",\"version\":\"2.0\"}}")
+        } else if method == "tools/list" {
+            var two = false
+            if k >= 0 { two = len(talks[k].seats) == 2 }
+            send_result(post, rpc, tools_list(two))
+        } else if method == "ping" {
+            send_result(post, rpc, "{}")
+        } else if method == "tools/call" {
+            if k < 0 {
+                wrong(post, rpc, "This session is closed.")
+                continue
+            }
+            let name = agent.word(d, params, "name")
+            var args = agent.raw(d, params, "arguments")
+            if args == "" { args = "{}" }
+            let debt = Debt(
+                post: post, rpc: rpc, kind: "new", from: from, talk: from, seat: seat, until: 0.0, stage: 0, call: 0,
+                name: name, args: args, note: "", ok: false
+            )
+            run(mut u, mut o, mut c, mut talks, mut p, work, debt, now)
+        } else {
+            post_reply(post, "{\"jsonrpc\":\"2.0\",\"id\":" + rpc + ",\"error\":{\"code\":-32601,\"message\":\"unknown method\"}}")
+        }
+    }
+    return some
+}
+
+// Quanto può fare da solo chi lavora in un certo modo, dal meno al più.
+fn power(mode: str) -> i64 {
+    return match mode {
+        "plan" => 0
+        "ask" => 1
+        "edit" => 2
+        "auto" => 3
+        else => 4
+    }
+}
+
+// Il sito di un indirizzo; niente se è un file o un server di questo computer.
+fn site_of(url: str) -> str {
+    let cut = index_of(url, "://") else return ""
+    if starts_with(url, "file") or starts_with(url, "about") { return "" }
+    var host = slice(url, cut + 3, len(url))
+    for stop in ["/", "?", "#"] {
+        let end = index_of(host, stop) else len(host)
+        host = slice(host, 0, end)
+    }
+    let name_end = text.last_index_of(host, "@") else -1
+    host = text.lower(slice(host, name_end + 1, len(host)))
+    let port = index_of(host, ":") else len(host)
+    host = slice(host, 0, port)
+    if host == "localhost" or host == "127.0.0.1" or host == "" or ends_with(host, ".localhost") { return "" }
+    return host
+}
+
+// Il file di un indirizzo `file://`, senza i segni con la percentuale.
+fn file_of(url: str) -> str {
+    var rest = text.strip_prefix(url, "file://") else return ""
+    for stop in ["?", "#"] {
+        let end = index_of(rest, stop) else len(rest)
+        rest = slice(rest, 0, end)
+    }
+    // Su Windows: /C:/cartella.
+    if len(rest) > 2 and rest[2] == ':' { rest = slice(rest, 1, len(rest)) }
+    var out = ""
+    var i = 0
+    while i < len(rest) {
+        if rest[i] == '%' and i + 2 < len(rest) {
+            let hex = "0123456789abcdef"
+            let a = index_of(hex, text.lower(slice(rest, i + 1, i + 2))) else -1
+            let b = index_of(hex, text.lower(slice(rest, i + 2, i + 3))) else -1
+            if a >= 0 and b >= 0 {
+                out = out + chr(a * 16 + b)
+                i += 3
+                continue
+            }
+        }
+        out = out + slice(rest, i, i + 1)
+        i += 1
+    }
+    return out
+}
+
+// Ciò che va chiesto a chi usa lo studio prima di farlo: un comando nel terminale, che gira
+// fuori da ogni gabbia, o un sito dove l'agente non è ancora stato. Niente se si può fare.
+fn must_ask(t: chat.Talk, p: panel.Panel, e: Debt, d: json.Doc, a: i64) -> str {
+    if e.ok or t.mode == "free" { return "" }
+    var what = ""
+    if e.name == "studio_terminal" { what = "terminal" }
+    if starts_with(e.name, "browser_") {
+        var url = p.web.url + ""
+        if e.name == "browser_open" { url = browser.address(agent.word(d, a, "url"), p.web.root) }
+        let host = site_of(url)
+        if host != "" { what = "site:" + host }
+        // Dal browser non si leggono i file che stanno fuori dalla cartella del lavoro.
+        let file = file_of(url)
+        let outside = not starts_with(text.lower(file), text.lower(t.project) + "/") or text.contains(file, "/..")
+        if file != "" and outside { what = "site:" + file }
+    }
+    if what == "" { return "" }
+    if (index_of(t.trusts, what) else -1) >= 0 { return "" }
+    return what
+}
+
+// Fa ciò che chiede `e`, subito o un poco alla volta.
+fn run(u: mut ui.Ui, o: mut Office, c: mut chat.Chats, talks: mut [chat.Talk], p: mut panel.Panel, work: project.Work, e: own Debt, now: i64) {
+    let d = json.parse(e.args) else {
+        wrong(e.post, e.rpc, "The arguments are not valid JSON.")
+        return
+    }
+    let a = json.root(d)
+    let k = chat.find_talk(talks, e.from)
+    if k < 0 { return }
+    let name = e.name + ""
+    let what = must_ask(talks[k], p, e, d, a)
+    if what != "" {
+        let last = chat.last_of(talks[k], talks[k].seats[min(e.seat, len(talks[k].seats) - 1)].who)
+        if last < 0 or not chat.working(talks[k]) {
+            wrong(e.post, e.rpc, "Nobody can approve this now.")
+            return
+        }
+        var ask = agent.new_ask("\"permit\"", 1, "Bash")
+        ask.key = to_str(e.post)
+        ask.given = what
+        ask.body = agent.word(d, a, "command")
+        ask.rules = "session"
+        if what != "terminal" {
+            ask.tool = "WebFetch"
+            ask.body = slice(what, 5, len(what))
+            ask.rules = ""
+        }
+        push(mut talks[k].messages[last].reply.asks, ask)
+        var debt = e
+        debt.kind = "permit"
+        push(mut o.debts, debt)
+        return
+    }
+    if starts_with(name, "session_") or name == "agent_spawn" {
+        sessions(mut u, mut o, mut c, mut talks, e, d, a, k, now)
+    } else if name == "partner_ask" {
+        if len(talks[k].seats) != 2 {
+            wrong(e.post, e.rpc, "There is no partner in this session.")
+            return
+        }
+        let to = 1 - e.seat
+        if talks[k].runs[to].busy {
+            wrong(e.post, e.rpc, "Your partner is working right now.")
+            return
+        }
+        let body = agent.word(d, a, "message")
+        let who = talks[k].seats[e.seat].who
+        let mine = c.services[who].name + ""
+        chat.put(mut talks[k], body, c.services[who].logo, now)
+        let s = setup(o, c, talks[k], to)
+        chat.ask(mut c, mut talks[k], to, s, mine + ", the agent you are paired with, writes:\n\n" + body, [], now)
+        var debt = e
+        debt.kind = "partner"
+        debt.seat = to
+        push(mut o.debts, debt)
+    } else if starts_with(name, "studio_") {
+        panels(mut u, mut o, mut talks, mut p, work, e, d, a, k, now)
+    } else if starts_with(name, "browser_") {
+        var debt = e
+        debt.kind = "browser"
+        debt.until = u.now + 45000.0
+        if p.web.state == 0 and name != "browser_open" {
+            wrong(debt.post, debt.rpc, "The browser is closed: use browser_open first.")
+            return
+        }
+        if c.now == k { ui.order(mut u, "peek:browser", "", 0) }
+        push(mut o.debts, debt)
+    } else if starts_with(name, "screen_") {
+        var debt = e
+        debt.kind = "screen"
+        if talks[k].hand == 2 {
+            wrong(debt.post, debt.rpc, "The user does not want you to use the screen.")
+            return
+        }
+        if talks[k].hand == 0 {
+            // Prima lo si chiede a chi sta al computer.
+            var ask = agent.new_ask("\"screen\"", 4, "")
+            ask.body = "Vede tutto ciò che c'è sullo schermo e può usare mouse e tastiera.\nCon Esc te lo riprendi."
+            ask.about = c.services[talks[k].seats[debt.seat].who].name + " vuole usare lo schermo"
+            ask.key = to_str(debt.post)
+            let last = chat.last_of(talks[k], talks[k].seats[debt.seat].who)
+            if last >= 0 {
+                var there = false
+                for q in talks[k].messages[last].reply.asks {
+                    if q.kind == 4 { there = true }
+                }
+                if not there { push(mut talks[k].messages[last].reply.asks, ask) }
+            }
+            debt.kind = "allow"
+        }
+        push(mut o.debts, debt)
+    } else {
+        wrong(e.post, e.rpc, "Unknown tool: " + name)
+    }
+}
+
+// ---- Le sessioni
+
+fn sessions(u: mut ui.Ui, o: mut Office, c: mut chat.Chats, talks: mut [chat.Talk], e: own Debt, d: json.Doc, a: i64, k: i64, now: i64) {
+    if e.name == "session_list" {
+        var out = ""
+        for t in talks {
+            let s = t.seats[0]
+            out = out + "- id " + t.id + " | " + t.title + " | " + c.services[s.who].name
+            if s.model != "" { out = out + " " + s.model }
+            out = out + " | " + t.project + " | " + state_word(t)
+            if t.id == e.from { out = out + " | this is you" }
+            if t.parent == e.from { out = out + " | created by you" }
+            out = out + "\n"
+        }
+        say(e.post, e.rpc, out)
+        return
+    }
+    if e.name == "session_create" or e.name == "agent_spawn" {
+        var body = agent.word(d, a, "message")
+        if e.name == "agent_spawn" { body = agent.word(d, a, "task") }
+        let mine = talks[k].seats[min(e.seat, len(talks[k].seats) - 1)]
+        let who = named(c, agent.word(d, a, "agent"), mine.who)
+        if c.services[who].path == "" {
+            wrong(e.post, e.rpc, c.services[who].name + " is not installed on this computer.")
+            return
+        }
+        // Un sub-agent non ne crea altri all'infinito.
+        var deep = 0
+        var up = k
+        while up >= 0 and deep < 8 {
+            if talks[up].parent == "" { break }
+            up = chat.find_talk(talks, talks[up].parent)
+            deep += 1
+        }
+        if deep >= 2 {
+            wrong(e.post, e.rpc, "Too many levels of sub-agents: do this part yourself.")
+            return
+        }
+        var seat = chat.seat_for(c, who)
+        if who == mine.who {
+            seat.model = mine.model
+            seat.level = mine.level
+        }
+        let model = agent.word(d, a, "model")
+        let level = agent.word(d, a, "effort")
+        if model != "" { seat.model = model }
+        if level != "" { seat.level = level }
+        var folder = agent.word(d, a, "folder")
+        if folder == "" { folder = talks[k].project + "" }
+        folder = ui.full_path(folder)
+        if not fs.exists(folder) {
+            wrong(e.post, e.rpc, "That folder does not exist: " + folder)
+            return
+        }
+        var allowed = false
+        for home in o.homes {
+            if folder == home or starts_with(folder, home + "/") { allowed = true }
+        }
+        if not allowed {
+            wrong(e.post, e.rpc, "The user has not opened that folder in the studio: work in " + talks[k].project)
+            return
+        }
+        // Non può avere più permessi di chi la crea.
+        var t = chat.new_talk(chat.new_id(mut c, now), folder, [seat], talks[k].mode)
+        t.parent = talks[k].id + ""
+        t.title = agent.word(d, a, "title")
+        if t.title == "" { t.title = chat.title_of(body) }
+        t.when = now
+        let id = t.id + ""
+        if body != "" {
+            chat.put(mut t, body, c.services[mine.who].logo, now)
+            let s = setup(o, c, t, 0)
+            chat.ask(mut c, mut t, 0, s, body, [], now)
+        }
+        push(mut talks, t)
+        if e.name == "session_create" {
+            say(e.post, e.rpc, "Created session " + id + ".")
+            return
+        }
+        var debt = e
+        debt.kind = "wait"
+        debt.talk = id
+        push(mut o.debts, debt)
+        return
+    }
+    let id = agent.word(d, a, "session")
+    let at = chat.find_talk(talks, id)
+    if at < 0 {
+        wrong(e.post, e.rpc, "There is no session " + id + ". Use session_list.")
+        return
+    }
+    if e.name == "session_send" {
+        if at == k {
+            wrong(e.post, e.rpc, "That is your own session.")
+            return
+        }
+        // Chi può meno non si fa aiutare da chi può di più.
+        if power(talks[at].mode) > power(talks[k].mode) {
+            wrong(e.post, e.rpc, "That session has more permissions than yours: ask the user to write there.")
+            return
+        }
+        let body = agent.word(d, a, "message")
+        if chat.working(talks[at]) {
+            push(mut talks[at].queue, body)
+            say(e.post, e.rpc, "It is working: the message will be delivered when it finishes.")
+            return
+        }
+        let mine = talks[k].seats[min(e.seat, len(talks[k].seats) - 1)]
+        chat.put(mut talks[at], body, c.services[mine.who].logo, now)
+        let s = setup(o, c, talks[at], 0)
+        chat.ask(mut c, mut talks[at], 0, s, body, [], now)
+        say(e.post, e.rpc, "Sent.")
+    } else if e.name == "session_read" {
+        let last = max(1, agent.whole(d, a, "last"))
+        var most = 4
+        if agent.child(d, a, "last") >= 0 { most = last }
+        let n = len(talks[at].messages)
+        var out = "State: " + state_word(talks[at]) + "\n"
+        for i in max(0, n - most)..n {
+            let m = talks[at].messages[i]
+            if m.who < 0 {
+                out = out + "\n[user]\n" + m.reply.body + "\n"
+                continue
+            }
+            var name = "koli"
+            if m.who < 3 { name = c.services[m.who].name + "" }
+            out = out + "\n[" + name + "]\n"
+            for s in m.reply.steps {
+                if s.kind == "think" { continue }
+                if s.kind == "say" {
+                    out = out + s.about + "\n"
+                } else {
+                    out = out + "› " + s.tool + " " + s.about + "\n"
+                }
+            }
+            out = out + m.reply.body + "\n"
+            if m.reply.failed != "" { out = out + "Error: " + m.reply.failed + "\n" }
+        }
+        say(e.post, e.rpc, out)
+    } else if e.name == "session_wait" {
+        var debt = e
+        debt.kind = "wait"
+        debt.talk = id
+        var seconds = agent.real(d, a, "seconds")
+        if seconds <= 0.0 { seconds = 1800.0 }
+        debt.until = u.now + seconds * 1000.0
+        push(mut o.debts, debt)
+    } else if e.name == "session_stop" {
+        for i in 0..len(talks[at].runs) { engine.halt(mut talks[at].runs[i]) }
+        say(e.post, e.rpc, "Stopping.")
+    }
+}
+
+// ---- I pannelli
+
+fn panels(u: mut ui.Ui, o: mut Office, talks: mut [chat.Talk], p: mut panel.Panel, work: project.Work, e: own Debt, d: json.Doc, a: i64, k: i64, now: i64) {
+    // Chi guarda un'altra cartella non se la vede cambiare sotto gli occhi.
+    let mine = e.name == "studio_open" or e.name == "studio_show" or e.name == "studio_terminal"
+    if mine and talks[k].project != work.root {
+        wrong(e.post, e.rpc, "The user is looking at another folder now: use your own tools instead.")
+        return
+    }
+    if e.name == "studio_state" {
+        var out = "Folder: " + talks[k].project + "\nFiles: " + to_str(len(work.files)) + "\nChanged files: " + to_str(len(work.changes)) + "\n"
+        var theme = "light"
+        if u.t.dark { theme = "dark" }
+        out = out + "Theme: " + theme + "\nTabs:\n"
+        for i in 0..len(p.tabs) {
+            let kind = match p.tabs[i].kind {
+                1 => "file"
+                2 => "terminal"
+                3 => "changes"
+                5 => "live code"
+                6 => "browser"
+                else => "empty"
+            }
+            out = out + "- " + kind + " " + p.tabs[i].path
+            if i == p.now { out = out + " (shown)" }
+            out = out + "\n"
+        }
+        for w in work.changes { out = out + "Changed: " + w.name + " +" + to_str(w.what.plus) + " -" + to_str(w.what.minus) + "\n" }
+        say(e.post, e.rpc, out)
+    } else if e.name == "studio_open" {
+        let path = agent.full(agent.word(d, a, "path"), talks[k].project)
+        if not fs.exists(path) {
+            wrong(e.post, e.rpc, "No such file: " + path)
+            return
+        }
+        ui.order(mut u, "peek:open", path, agent.whole(d, a, "line"))
+        say(e.post, e.rpc, "Opened.")
+    } else if e.name == "studio_show" {
+        let order = match agent.word(d, a, "panel") {
+            "files" => "files"
+            "changes" => "review-open"
+            "terminal" => "term-show"
+            "browser" => "browser"
+            "live" => "live"
+            else => "panel-close"
+        }
+        ui.order(mut u, "peek:" + order, "", 0)
+        say(e.post, e.rpc, "Done.")
+    } else if e.name == "studio_theme" {
+        if (agent.word(d, a, "theme") == "dark") != u.t.dark { ui.order(mut u, "theme", "", 0) }
+        say(e.post, e.rpc, "Done.")
+    } else if e.name == "studio_terminal" {
+        let command = agent.word(d, a, "command")
+        ui.order(mut u, "peek:term-run", talks[k].project + "\n" + command, 0)
+        var debt = e
+        debt.kind = "terminal"
+        debt.talk = talks[k].project + ""
+        var seconds = agent.real(d, a, "seconds")
+        if seconds <= 0.0 { seconds = 3.0 }
+        debt.until = u.now + min(600.0, seconds) * 1000.0 + 600.0
+        push(mut o.debts, debt)
+    } else if e.name == "studio_ask" {
+        var q = agent.Question(text: agent.word(d, a, "question"), head: "", id: "", many: false, names: [], notes: [], picked: [])
+        let all = agent.child(d, a, "options")
+        for i in 0..min(6, agent.items(d, all)) {
+            let v = json.at(d, all, i) else continue
+            push(mut q.names, json.as_str(d, v) else "")
+            push(mut q.notes, "")
+            push(mut q.picked, false)
+        }
+        var ask = agent.new_ask("\"studio\"", 2, "")
+        ask.key = to_str(e.post)
+        ask.questions = [q]
+        let last = chat.last_of(talks[k], talks[k].seats[min(e.seat, len(talks[k].seats) - 1)].who)
+        if last < 0 {
+            wrong(e.post, e.rpc, "Nobody can answer now.")
+            return
+        }
+        push(mut talks[k].messages[last].reply.asks, ask)
+        var debt = e
+        debt.kind = "answer"
+        push(mut o.debts, debt)
+    }
+}
+
+// La risposta di chi usa lo studio a una domanda fatta con `studio_ask` o al permesso di usare
+// lo schermo. Ritorna true se la domanda era dello studio.
+fn answered(o: mut Office, t: mut chat.Talk, a: agent.Ask, how: i64, said: str) -> bool {
+    if a.id != "\"studio\"" and a.id != "\"screen\"" and a.id != "\"permit\"" { return false }
+    let post = parse_i64(a.key) else 0
+    if a.id == "\"permit\"" {
+        // Un sito vale per tutta la conversazione, un comando una volta sola se non si dice sempre.
+        if how == 2 or (how == 1 and a.given != "terminal") { push(mut t.trusts, a.given + "") }
+        for i in 0..len(o.debts) {
+            if o.debts[i].post != post or o.debts[i].kind != "permit" { continue }
+            if how == 0 {
+                wrong(post, o.debts[i].rpc, "The user said no.")
+                o.debts[i].kind = "done"
+            } else {
+                o.debts[i].kind = "granted"
+                o.debts[i].ok = true
+            }
+        }
+        return true
+    }
+    if a.kind == 4 {
+        t.hand = 2
+        if how > 0 { t.hand = 1 }
+        return true
+    }
+    for i in 0..len(o.debts) {
+        if o.debts[i].post != post or o.debts[i].kind != "answer" { continue }
+        var out = said
+        if how == 0 and said == "" { out = "The user closed the question without answering." }
+        for q in a.questions {
+            for j in 0..len(q.names) {
+                if q.picked[j] and how > 0 { out = q.names[j] + "" }
+            }
+        }
+        say(post, o.debts[i].rpc, out)
+        o.debts[i].kind = "done"
+    }
+    return true
+}
+
+// ---- Un poco alla volta
+
+// Porta avanti ciò che è rimasto in sospeso.
+fn advance(u: mut ui.Ui, o: mut Office, c: mut chat.Chats, talks: mut [chat.Talk], p: mut panel.Panel, work: project.Work, now: i64) {
+    if len(o.debts) == 0 { return }
+    u.again = min(u.again, 30.0)
+    // Prima ciò che è appena stato approvato: riparte da capo, con il permesso.
+    for i in 0..len(o.debts) {
+        if o.debts[i].kind != "granted" { continue }
+        var e = copy_of(o.debts[i])
+        o.debts[i].kind = "done"
+        e.kind = "new"
+        run(mut u, mut o, mut c, mut talks, mut p, work, e, now)
+    }
+    for i in 0..len(o.debts) {
+        var e = o.debts[i]
+        let late = e.until > 0.0 and u.now > e.until
+        if e.kind == "wait" {
+            let k = chat.find_talk(talks, e.talk)
+            if k < 0 {
+                wrong(e.post, e.rpc, "That session was closed.")
+                e.kind = "done"
+            } else if not chat.working(talks[k]) and len(talks[k].queue) == 0 {
+                say(e.post, e.rpc, last_answer(talks[k]))
+                talks[k].unread = false
+                e.kind = "done"
+            } else if late {
+                say(e.post, e.rpc, "It is still " + state_word(talks[k]) + ". Call session_wait again to keep waiting.")
+                e.kind = "done"
+            }
+        } else if e.kind == "partner" {
+            let k = chat.find_talk(talks, e.talk)
+            if k < 0 {
+                e.kind = "done"
+            } else if e.seat >= len(talks[k].runs) {
+                wrong(e.post, e.rpc, "Your partner has left.")
+                e.kind = "done"
+            } else if not talks[k].runs[e.seat].busy {
+                let last = chat.last_of(talks[k], talks[k].seats[e.seat].who)
+                var out = "(no text)"
+                if last >= 0 {
+                    out = talks[k].messages[last].reply.body + ""
+                    if talks[k].messages[last].reply.failed != "" { out = "Error: " + talks[k].messages[last].reply.failed }
+                }
+                say(e.post, e.rpc, out)
+                e.kind = "done"
+            }
+        } else if e.kind == "terminal" and late {
+            // Quello che ha ricevuto l'ultimo comando.
+            var at = -1
+            for j in 0..len(p.tabs) {
+                if p.tabs[j].kind != 2 or p.tabs[j].path != e.talk or p.tabs[j].sign != "" { continue }
+                if at < 0 {
+                    at = j
+                } else if p.tabs[j].used > p.tabs[at].used {
+                    at = j
+                }
+            }
+            var out = ""
+            if at >= 0 { out = term.text_of(mut p.tabs[at].term) }
+            if out == "" { out = "(the terminal is empty)" }
+            say(e.post, e.rpc, out)
+            e.kind = "done"
+        } else if e.kind == "allow" {
+            let k = chat.find_talk(talks, e.from)
+            if k < 0 {
+                e.kind = "done"
+            } else if talks[k].hand == 1 {
+                e.kind = "screen"
+            } else if talks[k].hand == 2 {
+                wrong(e.post, e.rpc, "The user does not want you to use the screen.")
+                e.kind = "done"
+            } else if not chat.working(talks[k]) {
+                e.kind = "done"
+            }
+        } else if e.kind == "permit" or e.kind == "answer" {
+            // Se l'agente è stato fermato la domanda non serve più.
+            let k = chat.find_talk(talks, e.from)
+            if k < 0 {
+                e.kind = "done"
+            } else if not chat.working(talks[k]) {
+                wrong(e.post, e.rpc, "The user stopped this session.")
+                e.kind = "done"
+            }
+        } else if e.kind == "browser" {
+            web(mut u, mut p, mut e, late)
+        }
+        o.debts[i] = e
+    }
+    // Lo schermo a parte: cambia anche lo stato dello studio.
+    for i in 0..len(o.debts) {
+        if o.debts[i].kind != "screen" { continue }
+        var e = o.debts[i]
+        screen(mut u, mut o, c, mut talks, mut e)
+        o.debts[i] = e
+    }
+    var left: [Debt] = []
+    for e in o.debts {
+        if e.kind != "done" { push(mut left, copy_of(e)) }
+    }
+    o.debts = left
+}
+
+fn copy_of(e: Debt) -> Debt {
+    return Debt(
+        post: e.post, rpc: e.rpc, kind: e.kind, from: e.from, talk: e.talk, seat: e.seat, until: e.until, stage: e.stage,
+        call: e.call, name: e.name, args: e.args, note: e.note, ok: e.ok
+    )
+}
+
+// ---- Il browser
+
+// Il codice che guarda la pagina: dà un nome a ogni cosa che si può premere o riempire.
+fn eyes() -> str {
+    return "(()=>{const s=(window.__studio=window.__studio||{n:0,m:new Map()});const q='a[href],button,input,textarea,select,summary,[role=button],[role=link],[role=tab],[role=checkbox],[role=menuitem],[role=option],[role=switch],[contenteditable=true],[onclick],[tabindex]:not([tabindex=\"-1\"])';const out=[];for(const e of document.querySelectorAll(q)){const r=e.getBoundingClientRect();if(r.width<2||r.height<2||r.bottom<0||r.right<0||r.top>innerHeight||r.left>innerWidth)continue;const c=getComputedStyle(e);if(c.visibility==='hidden'||c.display==='none')continue;let id=e.__sref;if(!id){id='e'+(++s.n);e.__sref=id;s.m.set(id,e)}const t=e.tagName.toLowerCase();const k=e.getAttribute('role')||(t==='a'?'link':t==='input'?(e.type||'text'):t);let n=(e.getAttribute('aria-label')||e.innerText||e.placeholder||e.title||e.name||e.alt||'').trim().replace(/\\s+/g,' ').slice(0,90);let v=('value'in e&&t!=='button'&&e.type!=='password')?String(e.value).slice(0,60):'';out.push(id+' '+k+' \"'+n+'\"'+(v?' = \"'+v+'\"':'')+(e.disabled?' (disabled)':''));if(out.length>=150)break}return scrollX+' '+scrollY+'\\n'+document.title+'\\n'+location.href+'\\n'+innerWidth+'x'+innerHeight+', scrolled '+Math.round(scrollY)+' of '+Math.max(0,Math.round(document.documentElement.scrollHeight-innerHeight))+'\\n'+out.join('\\n')})()"
+}
+
+// Porta un elemento in vista e dice dov'è il suo centro.
+fn finger(ref: str) -> str {
+    return "(()=>{const e=window.__studio&&window.__studio.m.get(" + json.quote(ref) + ");if(!e||!e.isConnected)return '';e.scrollIntoView({block:'center',inline:'center',behavior:'instant'});const r=e.getBoundingClientRect();return Math.round(r.left+r.width/2)+' '+Math.round(r.top+r.height/2)})()"
+}
+
+fn evaluate(code: str) -> i64 {
+    return browser.web_call("Runtime.evaluate", "{\"expression\":" + json.quote(code) + ",\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true}")
+}
+
+// Il valore di un `Runtime.evaluate`, come testo; `ok` è falso se il codice ha fallito.
+struct Value {
+    ok: bool,
+    said: str,
+}
+
+fn value_of(body: str) -> Value {
+    let d = json.parse(body) else return Value(ok: false, said: body)
+    let top = json.root(d)
+    let bad = agent.child(d, top, "exceptionDetails")
+    if bad >= 0 {
+        var said = agent.word(d, agent.child(d, bad, "exception"), "description")
+        if said == "" { said = agent.word(d, bad, "text") }
+        return Value(ok: false, said: said)
+    }
+    let v = agent.child(d, agent.child(d, top, "result"), "value")
+    if v < 0 { return Value(ok: true, said: "undefined") }
+    if json.kind(d, v) == "str" {
+        let said = json.as_str(d, v) else ""
+        return Value(ok: true, said: said)
+    }
+    return Value(ok: true, said: json.write(d, v))
+}
+
+// Ciò che si vede nella pagina, e di quanto è scorsa: lo dice la prima riga di `eyes`.
+struct Seen {
+    x: str,
+    y: str,
+    said: str,
+}
+
+fn seen(said: str) -> Seen {
+    let whole = Seen(x: "0", y: "0", said: said)
+    let end = index_of(said, "\n") else return whole
+    let two = split(slice(said, 0, end), " ")
+    if len(two) != 2 { return whole }
+    let x = parse_f64(two[0]) else return whole
+    let y = parse_f64(two[1]) else return whole
+    return Seen(x: to_str(x), y: to_str(y), said: slice(said, end + 1, len(said)))
+}
+
+fn web(u: mut ui.Ui, p: mut panel.Panel, e: mut Debt, late: bool) {
+    let d = json.parse(e.args) else return
+    let a = json.root(d)
+    let name = e.name + ""
+    if late {
+        wrong(e.post, e.rpc, "The page did not answer in time.")
+        e.kind = "done"
+        return
+    }
+    if name == "browser_dialog" {
+        if p.web.dialog == "" {
+            wrong(e.post, e.rpc, "There is no dialog open.")
+        } else {
+            browser.settle(mut p.web, agent.yes(d, a, "accept"), agent.word(d, a, "text"))
+            say(e.post, e.rpc, "Answered. Use browser_look to see the page.")
+        }
+        e.kind = "done"
+        return
+    }
+    if p.web.dialog != "" and name != "browser_console" {
+        // La pagina è ferma: nessun'altra risposta arriverebbe.
+        let said = "The page has opened a dialog, [" + p.web.dialog + "] " + p.web.asks + "\nAnswer it with browser_dialog."
+        say(e.post, e.rpc, said)
+        e.kind = "done"
+        return
+    }
+    if e.stage == 0 {
+        if name == "browser_open" {
+            browser.open(mut p.web, agent.word(d, a, "url"))
+            e.stage = 10
+            e.call = to_i64(u.now)
+            return
+        }
+        if name == "browser_console" {
+            var out = ""
+            for row in p.web.notes { out = out + row + "\n" }
+            p.web.notes = []
+            if out == "" { out = "(the console is empty)" }
+            say(e.post, e.rpc, out)
+            e.kind = "done"
+            return
+        }
+        if name == "browser_look" {
+            e.stage = 20
+            e.call = evaluate(eyes())
+            return
+        }
+        if name == "browser_read" {
+            e.stage = 30
+            e.call = evaluate("document.title+'\\n'+location.href+'\\n\\n'+(document.body?document.body.innerText:'').slice(0,40000)")
+            return
+        }
+        if name == "browser_script" {
+            let code = agent.word(d, a, "code")
+            var whole = code
+            if text.contains(code, "return") { whole = "(async()=>{" + code + "\n})()" }
+            e.stage = 30
+            e.call = evaluate(whole)
+            return
+        }
+        if name == "browser_key" {
+            let key = agent.word(d, a, "key")
+            var found = false
+            for k in 1..14 {
+                let one = browser.key_of(k)
+                if text.lower(one.name) != text.lower(key) { continue }
+                browser.tap(one.name, one.code, one.letter, 0)
+                found = true
+            }
+            if not found and len(key) == 1 {
+                let _ = browser.web_call("Input.insertText", "{\"text\":" + json.quote(key) + "}")
+                found = true
+            }
+            if not found {
+                wrong(e.post, e.rpc, "Unknown key: " + key)
+                e.kind = "done"
+                return
+            }
+            after(mut u, mut e)
+            return
+        }
+        if name == "browser_scroll" {
+            let _ = evaluate("window.scrollBy({left:" + browser.number(agent.real(d, a, "dx")) + ",top:" + browser.number(agent.real(d, a, "dy")) + ",behavior:'instant'})")
+            after(mut u, mut e)
+            return
+        }
+        // Premere o scrivere: prima si trova dov'è.
+        let ref = agent.word(d, a, "ref")
+        if ref != "" {
+            e.stage = 1
+            e.call = evaluate(finger(ref))
+            return
+        }
+        if name == "browser_type" {
+            write_in(d, a)
+            after(mut u, mut e)
+            return
+        }
+        click(mut u, mut p, d, a, agent.real(d, a, "x"), agent.real(d, a, "y"))
+        after(mut u, mut e)
+        return
+    }
+    if e.stage == 10 {
+        // Si aspetta che la pagina sia pronta, e ancora un attimo.
+        let since = u.now - to_f64(e.call)
+        if p.web.state == 0 {
+            wrong(e.post, e.rpc, "The browser did not start: " + p.web.wrong)
+            e.kind = "done"
+        } else if p.web.state == 3 and p.web.wanted == "" and since > 900.0 {
+            e.stage = 20
+            e.call = evaluate(eyes())
+        }
+        return
+    }
+    if e.stage == 15 {
+        if u.now < to_f64(e.call) or p.web.state == 2 { return }
+        e.stage = 25
+        e.call = evaluate(eyes())
+        return
+    }
+    let got = browser.web_answer(e.call) else return
+    if e.stage == 1 {
+        let v = value_of(got)
+        let cut = index_of(v.said, " ") else -1
+        if cut < 0 {
+            wrong(e.post, e.rpc, "That element is no longer on the page: use browser_look again.")
+            e.kind = "done"
+            return
+        }
+        let left = parse_i64(slice(v.said, 0, cut)) else 0
+        let top = parse_i64(slice(v.said, cut + 1, len(v.said))) else 0
+        click(mut u, mut p, d, a, to_f64(left), to_f64(top))
+        if name == "browser_type" {
+            if agent.yes(d, a, "clear") { let _ = evaluate("(()=>{const e=document.activeElement;if(e&&'value'in e){e.select()}else{document.execCommand('selectAll')}})()") }
+            write_in(d, a)
+        }
+        after(mut u, mut e)
+    } else if e.stage == 20 {
+        // Dopo la lista, la foto.
+        let v = seen(value_of(got).said)
+        e.note = v.said
+        e.stage = 21
+        var how = "{\"format\":\"jpeg\",\"quality\":70,\"optimizeForSpeed\":true"
+        if p.web.scale != 1.0 {
+            // Su uno schermo denso la foto sarebbe più grande della pagina, e i punti che
+            // l'agente ci legge non sarebbero quelli dove premere.
+            how = how + ",\"clip\":{\"x\":" + v.x + ",\"y\":" + v.y + ",\"width\":" + to_str(p.web.w)
+            how = how + ",\"height\":" + to_str(p.web.h) + ",\"scale\":" + to_str(1.0 / p.web.scale) + "}"
+        }
+        e.call = browser.web_call("Page.captureScreenshot", how + "}")
+    } else if e.stage == 21 {
+        let shot = json.parse(got) else {
+            say(e.post, e.rpc, e.note)
+            e.kind = "done"
+            return
+        }
+        let data = agent.word(shot, json.root(shot), "data")
+        if data == "" {
+            say(e.post, e.rpc, e.note)
+        } else {
+            say_with(e.post, e.rpc, e.note, data)
+        }
+        e.kind = "done"
+    } else if e.stage == 25 {
+        say(e.post, e.rpc, "Done. Now on the page:\n" + seen(value_of(got).said).said)
+        e.kind = "done"
+    } else {
+        let v = value_of(got)
+        if v.ok {
+            say(e.post, e.rpc, v.said)
+        } else {
+            wrong(e.post, e.rpc, v.said)
+        }
+        e.kind = "done"
+    }
+}
+
+// Dopo un'azione la pagina ha un momento per cambiare.
+fn after(u: mut ui.Ui, e: mut Debt) {
+    e.stage = 15
+    e.call = to_i64(u.now) + 500
+}
+
+fn write_in(d: json.Doc, a: i64) {
+    let _ = browser.web_call("Input.insertText", "{\"text\":" + json.quote(agent.word(d, a, "text")) + "}")
+    if agent.yes(d, a, "enter") { browser.tap("Enter", 13, "\r", 0) }
+}
+
+fn click(u: mut ui.Ui, p: mut panel.Panel, d: json.Doc, a: i64, x: f64, y: f64) {
+    var button = agent.word(d, a, "button")
+    if button == "" { button = "left" }
+    let count = max(1, agent.whole(d, a, "count"))
+    browser.mouse("mouseMoved", x, y, "", 0, 0)
+    for n in 1..count + 1 {
+        browser.mouse("mousePressed", x, y, button, n, 0)
+        browser.mouse("mouseReleased", x, y, button, n, 0)
+    }
+    p.web.mark_x = x
+    p.web.mark_y = y
+    p.web.marked = u.now
+}
+
+// ---- Lo schermo
+
+fn screen(u: mut ui.Ui, o: mut Office, c: chat.Chats, talks: mut [chat.Talk], e: mut Debt) {
+    let d = json.parse(e.args) else return
+    let a = json.root(d)
+    let name = e.name + ""
+    if e.stage == 0 {
+        let fresh = o.hands != e.from
+        o.hands = e.from + ""
+        o.doing = name + ""
+        o.touched = u.now
+        if fresh or u.w > 400.0 {
+            // La finestra si fa piccola prima di guardare.
+            ui.order(mut u, "small", "", 1)
+            e.until = u.now + 450.0
+        }
+        e.stage = 1
+        return
+    }
+    if u.now < e.until { return }
+    o.touched = u.now
+    if e.stage == 1 {
+        let problem = act(mut u, mut o, name, d, a)
+        if problem != "" {
+            wrong(e.post, e.rpc, problem)
+            e.kind = "done"
+            return
+        }
+        e.stage = 2
+        e.until = u.now + 60.0
+        if name != "screen_look" { e.until = u.now + 550.0 }
+        return
+    }
+    // La foto dopo ogni azione: chi agisce vede subito cosa è successo.
+    let all = screens()
+    let which = min(max(0, agent.whole(d, a, "screen")), max(0, len(all) / 4 - 1))
+    if len(all) < 4 {
+        wrong(e.post, e.rpc, "There is no screen to look at.")
+        e.kind = "done"
+        return
+    }
+    let w = all[which * 4 + 2]
+    let h = all[which * 4 + 3]
+    let pic = screen_look(o.shot, all[which * 4], all[which * 4 + 1], w, h) else err {
+        wrong(e.post, e.rpc, err)
+        e.kind = "done"
+        return
+    }
+    o.shot = pic
+    o.shot_x = to_f64(all[which * 4])
+    o.shot_y = to_f64(all[which * 4 + 1])
+    let most = 1568
+    o.shot_scale = max(1.0, to_f64(max(w, h)) / to_f64(most))
+    let pw = to_i64(to_f64(w) / o.shot_scale + 0.5)
+    let ph = to_i64(to_f64(h) / o.shot_scale + 0.5)
+    show_shot(mut talks, e.from, e.seat, pic)
+    say_with(e.post, e.rpc, "Screen " + to_str(which) + ", " + to_str(pw) + "x" + to_str(ph) + " pixels.", ui.picture_code(pic, most, false))
+    e.kind = "done"
+}
+
+// Attacca la foto, in piccolo, al passo che l'ha chiesta: poi si può rivedere cosa ha fatto.
+fn show_shot(talks: mut [chat.Talk], from: str, seat: i64, pic: i64) {
+    let k = chat.find_talk(talks, from)
+    if k < 0 { return }
+    let at = chat.last_of(talks[k], talks[k].seats[min(seat, len(talks[k].seats) - 1)].who)
+    if at < 0 { return }
+    var i = len(talks[k].messages[at].reply.steps) - 1
+    while i >= 0 {
+        if talks[k].messages[at].reply.steps[i].kind == "studio" and talks[k].messages[at].reply.steps[i].shot < 0 {
+            talks[k].messages[at].reply.steps[i].shot = ui.picture_small(pic, 720)
+            return
+        }
+        i -= 1
+    }
+}
+
+// Fa un'azione sullo schermo. Ritorna cosa non ha funzionato, o niente.
+fn act(u: mut ui.Ui, o: mut Office, name: str, d: json.Doc, a: i64) -> str {
+    if name == "screen_look" { return "" }
+    let x = to_i64(o.shot_x + agent.real(d, a, "x") * o.shot_scale)
+    let y = to_i64(o.shot_y + agent.real(d, a, "y") * o.shot_scale)
+    if name == "screen_type" {
+        hand_say(agent.word(d, a, "text")) else err { return err }
+        return ""
+    }
+    if name == "screen_key" { return keys(mut u, mut o, agent.word(d, a, "keys")) }
+    if o.shot < 0 { return "Look at the screen first, with screen_look." }
+    hand_go(x, y) else err { return err }
+    if name == "screen_move" { return "" }
+    time.sleep_ms(40)
+    if name == "screen_scroll" {
+        hand_wheel(agent.whole(d, a, "dx"), 0 - agent.whole(d, a, "dy")) else err { return err }
+        return ""
+    }
+    if name == "screen_drag" {
+        hand_button(0, true) else err { return err }
+        let tx = o.shot_x + agent.real(d, a, "to_x") * o.shot_scale
+        let ty = o.shot_y + agent.real(d, a, "to_y") * o.shot_scale
+        for i in 1..13 {
+            let p = to_f64(i) / 12.0
+            hand_go(to_i64(to_f64(x) + (tx - to_f64(x)) * p), to_i64(to_f64(y) + (ty - to_f64(y)) * p)) else break
+            time.sleep_ms(12)
+        }
+        hand_button(0, false) else err { return err }
+        return ""
+    }
+    let which = match agent.word(d, a, "button") {
+        "right" => 1
+        "middle" => 2
+        else => 0
+    }
+    for i in 0..min(3, max(1, agent.whole(d, a, "count"))) {
+        if i > 0 { time.sleep_ms(60) }
+        hand_button(which, true) else err { return err }
+        time.sleep_ms(20)
+        hand_button(which, false) else err { return err }
+    }
+    return ""
+}
+
+// Una combinazione: i tasti si premono in ordine e si lasciano al contrario.
+fn keys(u: mut ui.Ui, o: mut Office, given: str) -> str {
+    var names: [str] = []
+    for part in split(text.replace(given, "++", "+plus"), "+") {
+        if trim(part) != "" { push(mut names, trim(part)) }
+    }
+    if len(names) == 0 { return "No key given." }
+    var bad = ""
+    var down = 0
+    for n in names {
+        let low = text.lower(n)
+        if low == "escape" or low == "esc" { o.own_escape = u.now }
+        hand_press(n, true) else err {
+            bad = err
+            break
+        }
+        down += 1
+        time.sleep_ms(18)
+    }
+    var i = down - 1
+    while i >= 0 {
+        hand_press(names[i], false) else err { bad = err }
+        i -= 1
+    }
+    return bad
+}
+
+// Chi sta al computer si riprende lo schermo: chi lo stava usando lo viene a sapere.
+fn let_go(o: mut Office, talks: mut [chat.Talk]) {
+    let k = chat.find_talk(talks, o.hands)
+    if k >= 0 { talks[k].hand = 0 }
+    for i in 0..len(o.debts) {
+        if o.debts[i].from != o.hands or (o.debts[i].kind != "screen" and o.debts[i].kind != "allow") { continue }
+        wrong(o.debts[i].post, o.debts[i].rpc, "The user took back the computer. Stop using the screen and ask what to do.")
+        o.debts[i].kind = "done"
+    }
+    o.hands = ""
+}
+
+// Se chi sta al computer ha premuto Esc mentre un agente usa lo schermo.
+fn escaped(u: ui.Ui, o: Office) -> bool {
+    if o.hands == "" or u.now - o.own_escape < 700.0 { return false }
+    return hand_escape()
+}

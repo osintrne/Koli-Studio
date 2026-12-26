@@ -1,0 +1,57 @@
+// Cercare tra tanti nomi scrivendone un pezzo.
+use text
+
+struct Hit {
+    k: i64,
+    score: i64,
+}
+
+// Quanto `name` somiglia a `query`, già minuscola: -1 se non c'entra.
+fn score(name: str, query: str) -> i64 {
+    if len(query) == 0 { return 1 }
+    let low = text.lower(name)
+    var cut = 0
+    let slash = text.last_index_of(low, "/") else -1
+    cut = slash + 1
+    let file = slice(low, cut, len(low))
+    // Il nome del file conta più della cartella, l'inizio più del mezzo, il corto più del lungo.
+    let short = 200 - min(len(low), 199)
+    if starts_with(file, query) { return 3000 + short }
+    if (index_of(file, query) else -1) >= 0 { return 2000 + short }
+    if (index_of(low, query) else -1) >= 0 { return 1000 + short }
+    // Le lettere nello stesso ordine, anche lontane.
+    var i = 0
+    var gaps = 0
+    var last = -1
+    for j in 0..len(low) {
+        if i < len(query) and low[j] == query[i] {
+            if last >= 0 and j != last + 1 { gaps += 1 }
+            last = j
+            i += 1
+        }
+    }
+    if i < len(query) or gaps > 3 { return -1 }
+    return 500 - gaps * 50 + short / 4
+}
+
+// I migliori `most`, dal primo; a pari merito vale l'ordine di partenza.
+fn best(names: [str], query: str, most: i64) -> [i64] {
+    let low = text.lower(trim(query))
+    var top: [Hit] = []
+    for k in 0..len(names) {
+        let s = score(names[k], low)
+        if s < 0 { continue }
+        if len(top) == most and top[most - 1].score >= s { continue }
+        push(mut top, Hit(k: k, score: s))
+        var i = len(top) - 1
+        while i > 0 and top[i].score > top[i - 1].score {
+            swap(mut top, i, i - 1)
+            i -= 1
+        }
+        if len(top) > most { pop(mut top) }
+        if low == "" and len(top) == most { break }
+    }
+    var out: [i64] = []
+    for h in top { push(mut out, h.k) }
+    return out
+}

@@ -1,0 +1,40 @@
+[package]
+name = "desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Finestra, disegno, testo, terminale e processi per i programmi koli."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+koli-ffi = { git = "https://github.com/tempestrimuru0/koli-ffi" }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+swash = "0.2.11"
+rayon = "1"
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
+getrandom = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+serde_json = "1"
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+portable-pty = "0.9"
+vt100 = "0.18"
+which = "8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_Security", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_SystemInformation", "Wdk_System_SystemServices"] }
+rfd = { version = "0.18", default-features = false }
+
+[target.'cfg(not(windows))'.dependencies]
+softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+x11rb = { version = "0.13", features = ["xtest"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[workspace]

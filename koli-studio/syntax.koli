@@ -1,0 +1,378 @@
+// I colori del codice. Una riga alla volta: ciò che continua sulla riga dopo, come un
+// commento lungo, passa nello stato.
+use text
+use "ui.koli"
+
+// I pezzi di una riga, come coppie (dove finisce, colore), e lo stato per quella dopo.
+struct Painted {
+    spans: [i64],
+    state: i64,
+}
+
+// Le lingue: 0 testo, 1 koli, 2 rust, 3 javascript, 4 python, 5 json, 6 toml, 7 markdown,
+// 8 html, 9 css, 10 c e simili, 11 shell.
+fn language(path: str) -> i64 {
+    let dot = text.last_index_of(path, ".") else return 0
+    return match text.lower(slice(path, dot + 1, len(path))) {
+        "koli" => 1
+        "rs" => 2
+        "js", "ts", "jsx", "tsx", "mjs", "cjs", "vue" => 3
+        "py" => 4
+        "json", "jsonc", "lock" => 5
+        "toml", "yaml", "yml", "ini", "cfg", "conf", "env" => 6
+        "md", "markdown" => 7
+        "html", "xml", "svg", "xaml", "csproj" => 8
+        "css", "scss" => 9
+        "c", "h", "cpp", "hpp", "cs", "java", "go", "kt", "swift", "php", "lua" => 10
+        "sh", "ps1", "bat", "cmd" => 11
+        else => 0
+    }
+}
+
+// Il nome di una lingua scritto dopo ``` in un testo.
+fn language_named(name: str) -> i64 {
+    return match text.lower(name) {
+        "rust" => 2
+        "javascript", "typescript" => 3
+        "python" => 4
+        "yaml" => 6
+        "markdown" => 7
+        "bash", "shell", "powershell", "console", "zsh" => 11
+        "csharp", "c++", "c#" => 10
+        else => language("x." + name)
+    }
+}
+
+// L'icona di un file.
+fn icon_of(path: str) -> str {
+    let name = text.lower(path)
+    if ends_with(name, "license") or ends_with(name, "license.txt") { return "f-license" }
+    if ends_with(name, ".gitignore") or ends_with(name, ".gitattributes") { return "f-git" }
+    if ends_with(name, "dockerfile") { return "f-docker" }
+    let dot = text.last_index_of(name, ".") else return "file"
+    return match slice(name, dot + 1, len(name)) {
+        "koli" => "mark-fill"
+        "rs" => "f-rust"
+        "json", "jsonc" => "f-json"
+        "md", "markdown" => "f-md"
+        "toml" => "f-toml"
+        "js", "mjs", "cjs" => "f-js"
+        "ts" => "f-ts"
+        "jsx", "tsx" => "f-react"
+        "vue" => "f-vue"
+        "py" => "f-py"
+        "html" => "f-html"
+        "css" => "f-css"
+        "scss" => "f-sass"
+        "yaml", "yml" => "f-yaml"
+        "lock" => "f-lock"
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "ico" => "f-image"
+        "sh", "bat", "cmd" => "f-sh"
+        "ps1" => "f-ps"
+        "c", "h" => "f-c"
+        "cpp", "hpp" => "f-cpp"
+        "cs" => "f-cs"
+        "java" => "f-java"
+        "go" => "f-go"
+        "xml", "xaml", "csproj", "sln" => "f-xml"
+        "exe" => "f-exe"
+        "dll", "so" => "f-dll"
+        "zip", "gz", "tar" => "f-zip"
+        "ttf", "otf", "woff2" => "f-font"
+        "lua" => "f-lua"
+        "php" => "f-php"
+        "db", "sqlite" => "f-db"
+        "csv", "tsv" => "f-csv"
+        else => "file"
+    }
+}
+
+// Le parole della lingua, ognuna tra due spazi.
+fn words_of(lang: i64) -> str {
+    return match lang {
+        1 => " fn let var if else while for in break continue return true false and or not mut own par struct enum match try fail by use extern none panic "
+        2 => " fn let mut if else while for in loop break continue return true false struct enum impl trait pub use mod crate self super match as ref move static const unsafe extern where type dyn async await "
+        3 => " function let const var if else while for in of break continue return true false null undefined new class extends import export from default async await try catch finally throw typeof instanceof this super switch case yield interface type enum readonly private public protected static void delete as "
+        4 => " def class if elif else while for in break continue return True False None and or not import from as with try except finally raise lambda pass yield global nonlocal async await is assert del "
+        10 => " if else while for do break continue return true false null nullptr new class struct enum public private protected static const void namespace using import package func go var let switch case default try catch finally throw this base virtual override abstract sealed async await foreach in out ref interface local function end then nil typedef sizeof include define readonly get set yield "
+        11 => " if then else elif fi for in do done while case esac function return exit echo cd set export param foreach "
+        else => " "
+    }
+}
+
+fn kinds_of(lang: i64) -> str {
+    return match lang {
+        1 => " i64 f64 bool str "
+        2 => " i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64 bool char str String Vec Option Result Box "
+        3 => " string number boolean any unknown never "
+        4 => " int float str bool list dict set tuple bytes "
+        10 => " int long short char float double bool byte string object decimal uint ulong size_t auto "
+        else => " "
+    }
+}
+
+fn is_name(c: i64) -> bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c > 127
+}
+
+fn is_digit(c: i64) -> bool {
+    return c >= '0' and c <= '9'
+}
+
+fn span(out: mut [i64], to: i64, color: i64) {
+    let n = len(out)
+    // Due pezzi vicini dello stesso colore sono uno solo.
+    if n >= 2 and out[n - 1] == color {
+        out[n - 2] = to
+        return
+    }
+    push(mut out, to)
+    push(mut out, color)
+}
+
+fn paint(s: str, lang: i64, state: i64, t: ui.Theme) -> Painted {
+    if lang == 0 { return Painted(spans: [len(s), t.ink], state: 0) }
+    if lang == 7 { return paint_markdown(s, state, t) }
+    if lang == 8 { return paint_html(s, state, t) }
+    return paint_code(s, lang, state, t)
+}
+
+// Dove finisce il testo tra virgolette che comincia a `i`.
+fn quote_end(s: str, i: i64) -> i64 {
+    let mark = s[i]
+    var j = i + 1
+    while j < len(s) {
+        if s[j] == '\\' {
+            j += 2
+            continue
+        }
+        if s[j] == mark { return j + 1 }
+        j += 1
+    }
+    return len(s)
+}
+
+fn paint_code(s: str, lang: i64, state: i64, t: ui.Theme) -> Painted {
+    var out: [i64] = []
+    var now = state
+    let n = len(s)
+    let words = words_of(lang)
+    let kinds = kinds_of(lang)
+    let hash = lang == 4 or lang == 6 or lang == 11
+    let blocks = lang == 2 or lang == 3 or lang == 9 or lang == 10
+    var i = 0
+    // In un file di impostazioni ciò che sta prima di `=` è il nome.
+    var key_end = -1
+    if lang == 6 {
+        let eq = index_of(s, "=") else (index_of(s, ":") else -1)
+        key_end = eq
+        if starts_with(trim(s), "[") {
+            return Painted(spans: [n, t.kind], state: 0)
+        }
+    }
+    while i < n {
+        if now == 1 {
+            let rest = slice(s, i, n)
+            let close = index_of(rest, "*/") else -1
+            if close < 0 {
+                span(mut out, n, t.note)
+                return Painted(spans: out, state: 1)
+            }
+            i += close + 2
+            span(mut out, i, t.note)
+            now = 0
+            continue
+        }
+        if now == 2 {
+            // Un testo di JavaScript tra apici inversi o uno di Python tra tre virgolette.
+            var mark = "`"
+            if lang == 4 { mark = "\"\"\"" }
+            let close = index_of(slice(s, i, n), mark) else -1
+            if close < 0 {
+                span(mut out, n, t.quote)
+                return Painted(spans: out, state: 2)
+            }
+            i += close + len(mark)
+            span(mut out, i, t.quote)
+            now = 0
+            continue
+        }
+        let c = s[i]
+        var next = 0
+        if i + 1 < n { next = s[i + 1] }
+        if (c == '/' and next == '/' and not hash and lang != 5 and lang != 9) or (c == '#' and hash) {
+            span(mut out, n, t.note)
+            return Painted(spans: out, state: 0)
+        }
+        if c == '/' and next == '*' and blocks {
+            span(mut out, i + 2, t.note)
+            i += 2
+            now = 1
+            continue
+        }
+        if lang == 4 and c == '"' and starts_with(slice(s, i, n), "\"\"\"") {
+            i += 3
+            span(mut out, i, t.quote)
+            now = 2
+            continue
+        }
+        if lang == 3 and c == '`' {
+            i += 1
+            span(mut out, i, t.quote)
+            now = 2
+            continue
+        }
+        // In Rust un apice da solo è una durata: 'a.
+        let life = lang == 2 and c == '\'' and i + 2 < n and s[i + 2] != '\'' and next != '\\'
+        if life {
+            i += 1
+            while i < n and is_name(s[i]) { i += 1 }
+            span(mut out, i, t.kind)
+            continue
+        }
+        if c == '"' or (c == '\'' and lang != 5) {
+            let to = quote_end(s, i)
+            var tone = t.quote
+            if lang == 5 and to < n and starts_with(trim(slice(s, to, n)), ":") { tone = t.call }
+            i = to
+            span(mut out, i, tone)
+            continue
+        }
+        if lang == 9 and c == '#' and is_name(next) {
+            i += 1
+            while i < n and is_name(s[i]) { i += 1 }
+            span(mut out, i, t.number)
+            continue
+        }
+        if is_digit(c) {
+            while i < n and (is_name(s[i]) or (s[i] == '.' and i + 1 < n and is_digit(s[i + 1]))) { i += 1 }
+            span(mut out, i, t.number)
+            continue
+        }
+        if is_name(c) {
+            let from = i
+            while i < n and (is_name(s[i]) or (lang == 9 and s[i] == '-')) { i += 1 }
+            let word = " " + slice(s, from, i) + " "
+            var tone = t.ink
+            if from < key_end {
+                tone = t.call
+            } else if (index_of(words, word) else -1) >= 0 or ((lang == 5 or lang == 6) and (word == " true " or word == " false " or word == " null ")) {
+                tone = t.word
+            } else if (index_of(kinds, word) else -1) >= 0 {
+                tone = t.kind
+            } else if i < n and (s[i] == '(' or (s[i] == '!' and lang == 2)) {
+                tone = t.call
+            } else if c >= 'A' and c <= 'Z' and lang != 5 and lang != 6 and lang != 11 {
+                tone = t.kind
+            } else if lang == 9 and i < n and s[i] == ':' {
+                tone = t.call
+            }
+            span(mut out, i, tone)
+            continue
+        }
+        i += 1
+        if c == ' ' or c == '\t' {
+            span(mut out, i, t.ink)
+        } else {
+            span(mut out, i, t.sign)
+        }
+    }
+    return Painted(spans: out, state: now)
+}
+
+fn paint_markdown(s: str, state: i64, t: ui.Theme) -> Painted {
+    var out: [i64] = []
+    let n = len(s)
+    let body = trim(s)
+    if starts_with(body, "```") { return Painted(spans: [n, t.note], state: 1 - state) }
+    if state == 1 { return Painted(spans: [n, t.quote], state: 1) }
+    if starts_with(body, "#") { return Painted(spans: [n, t.word], state: 0) }
+    if starts_with(body, ">") { return Painted(spans: [n, t.soft], state: 0) }
+    var i = 0
+    while i < n {
+        let c = s[i]
+        if c == '`' {
+            let close = index_of(slice(s, i + 1, n), "`") else -1
+            if close >= 0 {
+                i += close + 2
+                span(mut out, i, t.quote)
+                continue
+            }
+        }
+        if c == '[' {
+            let rest = slice(s, i, n)
+            let middle = index_of(rest, "](") else -1
+            if middle > 0 {
+                let close = index_of(slice(rest, middle, len(rest)), ")") else -1
+                if close > 0 {
+                    span(mut out, i + middle + 1, t.call)
+                    i += middle + close + 1
+                    span(mut out, i, t.note)
+                    continue
+                }
+            }
+        }
+        i += 1
+        if c == '*' or c == '|' or (c == '-' and starts_with(body, "-") and trim(slice(s, 0, i)) == "-") {
+            span(mut out, i, t.sign)
+        } else {
+            span(mut out, i, t.ink)
+        }
+    }
+    return Painted(spans: out, state: 0)
+}
+
+// Lo stato: 1 dentro un commento, 2 dentro un'etichetta.
+fn paint_html(s: str, state: i64, t: ui.Theme) -> Painted {
+    var out: [i64] = []
+    var now = state
+    let n = len(s)
+    var i = 0
+    while i < n {
+        if now == 1 {
+            let close = index_of(slice(s, i, n), "-->") else -1
+            if close < 0 {
+                span(mut out, n, t.note)
+                return Painted(spans: out, state: 1)
+            }
+            i += close + 3
+            span(mut out, i, t.note)
+            now = 0
+            continue
+        }
+        let c = s[i]
+        if now == 2 {
+            if c == '>' {
+                i += 1
+                span(mut out, i, t.sign)
+                now = 0
+            } else if c == '"' or c == '\'' {
+                i = quote_end(s, i)
+                span(mut out, i, t.quote)
+            } else if is_name(c) {
+                while i < n and (is_name(s[i]) or s[i] == '-' or s[i] == ':') { i += 1 }
+                span(mut out, i, t.call)
+            } else {
+                i += 1
+                span(mut out, i, t.sign)
+            }
+            continue
+        }
+        if starts_with(slice(s, i, min(n, i + 4)), "<!--") {
+            now = 1
+            continue
+        }
+        if c == '<' {
+            i += 1
+            while i < n and (s[i] == '/' or s[i] == '!' or s[i] == '?') { i += 1 }
+            span(mut out, i, t.sign)
+            while i < n and (is_name(s[i]) or s[i] == '-' or s[i] == ':' or s[i] == '.') { i += 1 }
+            span(mut out, i, t.word)
+            now = 2
+            continue
+        }
+        i += 1
+        span(mut out, i, t.ink)
+    }
+    return Painted(spans: out, state: now)
+}

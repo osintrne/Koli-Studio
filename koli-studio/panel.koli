@@ -1,0 +1,532 @@
+// Il pannello a destra: schede con i file, i terminali e le modifiche.
+use fs
+use text
+use "ui.koli"
+use "field.koli"
+use "editor.koli"
+use "syntax.koli"
+use "mark.koli"
+use "term.koli"
+use "files.koli"
+use "review.koli"
+use "project.koli"
+use "chat.koli"
+use "live.koli"
+use "browser.koli"
+
+struct Tab {
+    // 1 un file, 2 un terminale, 3 le modifiche, 4 una scheda vuota, 5 il codice che nasce,
+    // 6 il browser, 7 un'immagine.
+    kind: i64,
+    name: str,
+    path: str,
+    // Un numero solo suo, per il fuoco e le animazioni.
+    key: i64,
+    doc: editor.Buffer,
+    term: term.View,
+    // Un file che non si può mostrare come testo.
+    blank: bool,
+    // Il Markdown letto invece che scritto.
+    reading: bool,
+    page: mark.Page,
+    roll: ui.Scroll,
+    // L'immagine, per i file che lo sono, o -1.
+    pic: i64,
+    // Il logo di chi sta nel terminale, se non è una shell, e l'ultimo comando ricevuto.
+    sign: str,
+    used: f64,
+}
+
+struct Panel {
+    tabs: [Tab],
+    now: i64,
+    open: bool,
+    wide: f64,
+    full: bool,
+    tree_open: bool,
+    serial: i64,
+    // Quanto sono scorse le schede, se non ci stanno.
+    slide: f64,
+    // La scheda da chiudere che ha modifiche non salvate.
+    asking: i64,
+    // Sotto quale punto si apre la domanda.
+    ask_x: f64,
+    // Dove ha cominciato chi sta trascinando il bordo.
+    grab: f64,
+    live: live.View,
+    web: browser.View,
+}
+
+fn new(home: str) -> Panel {
+    return Panel(
+        tabs: [], now: -1, open: false, wide: 0.56, full: false, tree_open: true, serial: 0, slide: 0.0, asking: -1,
+        ask_x: 0.0, grab: 0.0, live: live.new(), web: browser.new(home)
+    )
+}
+
+fn no_term() -> term.View {
+    return term.View(
+        id: -1, cols: 0, rows: 0, seen: 0, lines: [], runs: [], state: array(10, 0), picking: false,
+        r0: 0, c0: 0, r1: 0, c1: 0, rest: 0.0, first: "", ready: 0.0, born: 0.0, why: ""
+    )
+}
+
+// Una shell, o il motivo per cui non è partita.
+fn start_term(cwd: str, command: str, w: f64, h: f64) -> term.View {
+    let view = term.open(cwd, command, w, h) else err {
+        var missing = no_term()
+        missing.why = err
+        return missing
+    }
+    return view
+}
+
+fn new_tab(p: mut Panel, kind: i64, name: str, path: str) -> Tab {
+    p.serial += 1
+    return Tab(
+        kind: kind, name: name, path: path, key: 10000000 + p.serial * 1000, doc: editor.from_text("", ""),
+        term: no_term(), blank: false, reading: false, page: mark.empty(), roll: ui.scroll(), pic: -1, sign: "", used: 0.0
+    )
+}
+
+// Mette una scheda accanto a quella aperta e la mostra; una scheda vuota lascia il posto.
+fn add(p: mut Panel, tab: own Tab) {
+    let here = p.now
+    if here >= 0 and p.tabs[here].kind == 4 {
+        p.tabs[here] = tab
+    } else {
+        push(mut p.tabs, tab)
+        var i = len(p.tabs) - 1
+        while i > here + 1 {
+            swap(mut p.tabs, i, i - 1)
+            i -= 1
+        }
+        p.now = i
+    }
+    p.open = true
+    p.asking = -1
+}
+
+fn find_tab(p: Panel, kind: i64, path: str) -> i64 {
+    for i in 0..len(p.tabs) {
+        if p.tabs[i].kind == kind and p.tabs[i].path == path { return i }
+    }
+    return -1
+}
+
+fn go(u: mut ui.Ui, p: mut Panel, i: i64) {
+    p.now = i
+    p.open = true
+    p.asking = -1
+    if i >= 0 { u.focus = p.tabs[i].key }
+}
+
+// Apre un file, o torna alla sua scheda. `row` da 1; zero lascia il cursore dov'è.
+fn open_file(u: mut ui.Ui, p: mut Panel, path: str, row: i64) {
+    var at = find_tab(p, 1, path)
+    if at < 0 {
+        var tab = new_tab(mut p, 1, fs.file_name(path), path)
+        let doc = editor.open(path) else editor.from_text(path, "")
+        tab.blank = len(doc.lines) == 1 and len(doc.lines[0]) == 0 and ui.file_size(path) > 0
+        tab.doc = doc
+        if tab.blank { tab.pic = picture_of(path) }
+        add(mut p, tab)
+        at = p.now
+    }
+    if row > 0 { editor.go_to(mut p.tabs[at].doc, row - 1, 0) }
+    p.tabs[at].reading = p.tabs[at].reading and row == 0
+    go(mut u, mut p, at)
+}
+
+// L'immagine in un file, o -1 se non lo è.
+fn picture_of(path: str) -> i64 {
+    let low = text.lower(path)
+    for end in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico"] {
+        if ends_with(low, end) { return ui.picture_open(-1, path) else -1 }
+    }
+    return -1
+}
+
+// Mostra una scheda che esiste una volta sola: il codice che nasce o il browser.
+fn open_one(u: mut ui.Ui, p: mut Panel, kind: i64) {
+    let at = find_tab(p, kind, "")
+    if at >= 0 {
+        go(mut u, mut p, at)
+        return
+    }
+    let tab = new_tab(mut p, kind, "", "")
+    add(mut p, tab)
+}
+
+// Un'immagine in grande.
+fn open_picture(u: mut ui.Ui, p: mut Panel, pic: i64) {
+    var at = find_tab(p, 7, "")
+    if at < 0 {
+        let tab = new_tab(mut p, 7, "", "")
+        add(mut p, tab)
+        at = p.now
+    }
+    p.tabs[at].pic = pic
+    go(mut u, mut p, at)
+}
+
+fn open_term(u: mut ui.Ui, p: mut Panel, cwd: str, command: str) {
+    if command != "" {
+        if again(mut u, mut p, cwd, "", command) { return }
+    }
+    let tab = new_term(u, mut p, cwd, command)
+    add(mut p, tab)
+    let at = p.now
+    go(mut u, mut p, at)
+}
+
+// Un comando va in un terminale già aperto, se ce n'è uno che non sta facendo altro. `sign` è
+// l'agente a cui appartiene, o niente. Ritorna false se ne serve uno nuovo.
+fn again(u: mut ui.Ui, p: mut Panel, cwd: str, sign: str, command: str) -> bool {
+    for i in 0..len(p.tabs) {
+        if p.tabs[i].kind == 2 and p.tabs[i].path == cwd and p.tabs[i].sign == sign and term.free(p.tabs[i].term) {
+            term.write(p.tabs[i].term, command + "\r")
+            p.tabs[i].used = u.now
+            go(mut u, mut p, i)
+            return true
+        }
+    }
+    return false
+}
+
+// Un terminale nuovo, che comincia da `command` se c'è.
+fn new_term(u: ui.Ui, p: mut Panel, cwd: str, command: str) -> Tab {
+    var tab = new_tab(mut p, 2, project.name_of(cwd), cwd)
+    tab.term = start_term(cwd, command, u.w * 0.45, u.h - 120.0)
+    tab.used = u.now
+    return tab
+}
+
+fn open_review(u: mut ui.Ui, p: mut Panel) {
+    let at = find_tab(p, 3, "")
+    if at >= 0 {
+        go(mut u, mut p, at)
+        return
+    }
+    let tab = new_tab(mut p, 3, "", "")
+    add(mut p, tab)
+}
+
+fn open_start(p: mut Panel) {
+    if p.now >= 0 {
+        if p.tabs[p.now].kind == 4 { return }
+    }
+    let tab = new_tab(mut p, 4, "", "")
+    add(mut p, tab)
+}
+
+fn unsaved(p: Panel) -> i64 {
+    var n = 0
+    for i in 0..len(p.tabs) {
+        if p.tabs[i].kind == 1 and editor.dirty(p.tabs[i].doc) { n += 1 }
+    }
+    return n
+}
+
+// Chiude la scheda `i`; se ha modifiche non salvate prima chiede.
+fn close(u: mut ui.Ui, p: mut Panel, i: i64, sure: bool) {
+    if i < 0 or i >= len(p.tabs) { return }
+    if p.tabs[i].kind == 1 and editor.dirty(p.tabs[i].doc) and not sure {
+        p.now = i
+        p.asking = i
+        u.menu = 7000500
+        u.pick = -1
+        return
+    }
+    if p.tabs[i].kind == 2 { term.close(mut p.tabs[i].term) }
+    var j = i
+    while j + 1 < len(p.tabs) {
+        swap(mut p.tabs, j, j + 1)
+        j += 1
+    }
+    pop(mut p.tabs)
+    p.asking = -1
+    if p.now > i or p.now >= len(p.tabs) { p.now -= 1 }
+    if len(p.tabs) == 0 {
+        p.now = -1
+        p.open = false
+        p.full = false
+        u.focus = 0
+    } else {
+        u.focus = p.tabs[p.now].key
+    }
+}
+
+fn save(p: mut Panel, i: i64) -> bool {
+    if i < 0 or p.tabs[i].kind != 1 or p.tabs[i].blank { return false }
+    editor.save(mut p.tabs[i].doc) else return false
+    return true
+}
+
+fn tab_icon(t: Tab) -> str {
+    return match t.kind {
+        1 => syntax.icon_of(t.path)
+        2 => "terminal"
+        3 => "review"
+        5 => "lsp"
+        6 => "globe"
+        7 => "image"
+        else => "add"
+    }
+}
+
+fn is_program(d: editor.Buffer) -> bool {
+    if d.lang != 1 { return false }
+    for row in d.lines {
+        if starts_with(row, "fn main(") { return true }
+    }
+    return false
+}
+
+// Il pannello intero.
+fn show(u: mut ui.Ui, p: mut Panel, tree: mut files.Tree, v: mut review.View, work: mut project.Work, t: chat.Talk, x: f64, y: f64, w: f64, h: f64) {
+    let top_h = 46.0
+    header(mut u, mut p, x, y, w, top_h)
+    if p.now >= 0 { content(mut u, mut p, mut tree, mut v, mut work, t, p.now, x, y + top_h, w, h - top_h) }
+    ask_save(mut u, mut p, p.ask_x, y + top_h)
+}
+
+// Ciò che c'è nella scheda `at`.
+fn content(u: mut ui.Ui, p: mut Panel, tree: mut files.Tree, v: mut review.View, work: mut project.Work, t: chat.Talk, at: i64, x: f64, top: f64, w: f64, room: f64) {
+    let kind = p.tabs[at].kind
+    let key = p.tabs[at].key
+    if kind == 2 {
+        term.show(mut u, mut p.tabs[at].term, key, x, top, w, room)
+        // Finita la shell, la scheda si chiude da sola.
+        if term.over_now(p.tabs[at].term) and p.tabs[at].term.why == "" { ui.order(mut u, "close-tab", "", at) }
+        return
+    }
+    if kind == 3 {
+        review.show(mut u, mut v, mut work, x, top, w, room)
+        return
+    }
+    if kind == 4 {
+        start_page(mut u, x, top, w, room)
+        return
+    }
+    if kind == 5 {
+        live.show(mut u, mut p.live, t, x, top, w, room)
+        return
+    }
+    if kind == 6 {
+        browser.show(mut u, mut p.web, key, x, top, w, room)
+        return
+    }
+    if kind == 7 {
+        show_picture(p.tabs[at].pic, x, top, w, room)
+        return
+    }
+    // L'albero accanto al file, se c'è posto.
+    var tree_w = 0.0
+    if p.tree_open and w > 460.0 { tree_w = min(240.0, w * 0.34) }
+    let shown = ui.ease(mut u, 7000400, tree_w, 18.0)
+    if shown > 1.0 {
+        ui.enter(mut u, x, top, shown, room)
+        files.show(mut u, mut tree, work, x + shown - max(tree_w, 180.0), top, max(tree_w, 180.0), room, inside(work.root, p.tabs[at].path))
+        ui.leave(mut u)
+    }
+    let left = x + shown
+    let wide = w - shown
+    if p.tabs[at].pic >= 0 {
+        show_picture(p.tabs[at].pic, left, top, wide, room)
+        return
+    }
+    if p.tabs[at].blank {
+        ui.icon(tab_icon(p.tabs[at]), left + wide / 2.0, top + room / 2.0, 52.0, u.t.leaf)
+        return
+    }
+    if p.tabs[at].reading {
+        read_page(mut u, mut p.tabs[at], key, left, top, wide, room)
+        return
+    }
+    editor.show(mut u, mut p.tabs[at].doc, key, left, top, wide, room)
+}
+
+// Un'immagine intera, al centro, mai più grande del vero.
+fn show_picture(pic: i64, x: f64, y: f64, w: f64, h: f64) {
+    let size = ui.picture_size(pic)
+    if size[0] == 0 { return }
+    let pw = to_f64(size[0])
+    let ph = to_f64(size[1])
+    let k = min(1.0, min((w - 48.0) / pw, (h - 48.0) / ph))
+    if k <= 0.0 { return }
+    ui.picture(pic, x + (w - pw * k) / 2.0, y + (h - ph * k) / 2.0, pw * k, ph * k, 10.0)
+}
+
+// Il percorso visto dal progetto, o niente se sta fuori.
+fn inside(root: str, path: str) -> str {
+    if starts_with(path, root + "/") { return slice(path, len(root) + 1, len(path)) }
+    return ""
+}
+
+fn read_page(u: mut ui.Ui, t: mut Tab, k: i64, x: f64, y: f64, w: f64, h: f64) {
+    let wide = min(720.0, w - 64.0)
+    let body = editor.whole(t.doc)
+    if t.page.wide != wide or t.page.from != body { t.page = mark.build(body, wide) }
+    let size = t.page.high + 64.0
+    ui.roll(mut u, mut t.roll, k, x, y, w, h, size)
+    ui.enter(mut u, x, y, w, h)
+    let link = mark.show(mut u, t.page, k + 100, x + (w - wide) / 2.0, y + 28.0 - t.roll.at, y, y + h)
+    if link != "" { ui.order(mut u, "link", link, 0) }
+    ui.leave(mut u)
+    ui.bar(mut u, mut t.roll, k + 5, x, y, w, h, size)
+}
+
+// ---- Le schede
+
+fn header(u: mut ui.Ui, p: mut Panel, x: f64, y: f64, w: f64, h: f64) {
+    let k = 7000000
+    let middle = y + h / 2.0
+    let n = len(p.tabs)
+    var right = x + w - 24.0
+    var sign = "expand"
+    if p.full { sign = "shrink" }
+    if ui.button_sized(mut u, k + 1, sign, right, middle, 28.0, 16.0, u.t.soft) { p.full = not p.full }
+    right -= 32.0
+    if p.now >= 0 {
+        let at = p.now
+        if p.tabs[at].kind == 1 and is_program(p.tabs[at].doc) {
+            if ui.button_sized(mut u, k + 2, "play-fill", right, middle, 28.0, 18.0, u.t.good) { ui.order(mut u, "run", p.tabs[at].path, 0) }
+            right -= 32.0
+        }
+        if p.tabs[at].kind == 1 and p.tabs[at].doc.lang == 7 {
+            var look = "eye"
+            if p.tabs[at].reading { look = "edit" }
+            if ui.button_sized(mut u, k + 3, look, right, middle, 28.0, 17.0, u.t.soft) { p.tabs[at].reading = not p.tabs[at].reading }
+            right -= 32.0
+        }
+    }
+    // L'albero: da un file si apre e si chiude, da un'altra scheda porta ai file.
+    var on_file = false
+    if p.now >= 0 { on_file = p.tabs[p.now].kind == 1 }
+    var tree_tone = u.t.soft
+    if on_file and p.tree_open { tree_tone = u.t.ink }
+    if ui.button_sized(mut u, k + 4, "tree", x + 24.0, middle, 28.0, 17.0, tree_tone) {
+        if on_file {
+            p.tree_open = not p.tree_open
+        } else {
+            ui.order(mut u, "files", "", 0)
+        }
+    }
+    let from = x + 44.0
+    let room = right - from - 20.0
+    var wides = array(n, 0.0)
+    var total = 0.0
+    for i in 0..n {
+        wides[i] = tab_wide(p.tabs[i])
+        total += wides[i] + 4.0
+    }
+    // Se non ci stanno si stringono, poi scorrono.
+    if total > room and n > 0 {
+        let squeeze = max(0.0, (total - room) / to_f64(n))
+        total = 0.0
+        for i in 0..n {
+            wides[i] = max(min(wides[i], 64.0), wides[i] - squeeze)
+            total += wides[i] + 4.0
+        }
+    }
+    let limit = max(0.0, total - room)
+    if u.wheel != 0.0 and ui.over(u, k, from, y, room, h) {
+        p.slide -= u.wheel
+        u.wheel = 0.0
+    }
+    p.slide = min(limit, max(0.0, p.slide))
+    ui.enter(mut u, from, y, max(0.0, room), h)
+    var left = from - p.slide
+    for i in 0..n {
+        if p.asking == i { p.ask_x = min(max(left, from), x + w - 200.0) }
+        if draw_tab(mut u, mut p, i, left, y + 7.0, wides[i], h - 14.0) { go(mut u, mut p, i) }
+        left += wides[i] + 4.0
+    }
+    ui.leave(mut u)
+    if ui.button_sized(mut u, k + 5, "add", min(left, from + room) + 14.0, middle, 28.0, 17.0, u.t.faint) { open_start(mut p) }
+}
+
+fn tab_wide(t: Tab) -> f64 {
+    if t.kind > 2 { return 44.0 }
+    return min(200.0, ui.text_width(t.name, 0, 13.0) + 60.0)
+}
+
+// Una scheda. Ritorna true se la si preme.
+fn draw_tab(u: mut ui.Ui, p: mut Panel, i: i64, x: f64, y: f64, w: f64, h: f64) -> bool {
+    let k = p.tabs[i].key + 500
+    let middle = y + h / 2.0
+    let on = p.now == i
+    let here = ui.over(u, k, x, y, w, h) or ui.over(u, k + 1, x, y, w, h)
+    let dirty = p.tabs[i].kind == 1 and editor.dirty(p.tabs[i].doc)
+    let cx = x + w - 15.0
+    let small = w < 60.0
+    // La croce si vede sulla scheda aperta e su quella sotto il puntatore.
+    let crossed = (here or (on and not dirty)) and not (small and not here)
+    if crossed and ui.press(mut u, k + 1, cx - 9.0, middle - 9.0, 18.0, 18.0) {
+        ui.order(mut u, "close-tab", "", i)
+        return false
+    }
+    if here and u.middle { ui.order(mut u, "close-tab", "", i) }
+    let done = ui.press(mut u, k, x, y, w, h)
+    if on { ui.rect(x, y, w, h, 9.0, ui.alpha(u.t.ink, 0.08)) }
+    ui.glow(mut u, k, x, y, w, h, 9.0, here and not on)
+    var tone = u.t.soft
+    if on { tone = u.t.ink }
+    var look = tab_icon(p.tabs[i])
+    if p.tabs[i].sign != "" { look = p.tabs[i].sign + "" }
+    var icon_tone = tone
+    if p.tabs[i].kind == 1 { icon_tone = u.t.leaf }
+    if small and crossed {
+        ui.icon("close", x + w / 2.0, middle, 14.0, tone)
+        return done
+    }
+    if p.tabs[i].kind > 2 {
+        ui.icon(look, x + w / 2.0, middle, 16.0, icon_tone)
+    } else {
+        ui.icon(look, x + 17.0, middle, 15.0, icon_tone)
+        let back = ui.cover(u.t.card, ui.alpha(u.t.ink, 0.08 * ui.flag(on)))
+        ui.line_of(p.tabs[i].name, x + 31.0, middle, w - 56.0, 0, 13.0, tone, back)
+    }
+    if crossed {
+        let near = ui.over(u, k + 1, cx - 9.0, middle - 9.0, 18.0, 18.0)
+        if near { ui.rect(cx - 9.0, middle - 9.0, 18.0, 18.0, 5.0, u.t.press) }
+        ui.icon("close", cx, middle, 13.0, tone)
+    } else if dirty {
+        ui.rect(cx - 3.5, middle - 3.5, 7.0, 7.0, 3.5, u.t.soft)
+    }
+    return done
+}
+
+// Chiudere un file non salvato: salvarlo o lasciar perdere.
+fn ask_save(u: mut ui.Ui, p: mut Panel, x: f64, y: f64) {
+    if p.asking < 0 { return }
+    let chosen = ui.list(mut u, 7000500, x, y + 4.0, 190.0, false, ["save", "delete"], ["Salva", "Non salvare"], [], -1)
+    let at = p.asking
+    if chosen == 0 {
+        if save(mut p, at) { close(mut u, mut p, at, true) }
+    } else if chosen == 1 {
+        close(mut u, mut p, at, true)
+    } else if u.menu != 7000500 {
+        p.asking = -1
+    }
+}
+
+// La scheda vuota: quattro strade, quattro icone.
+fn start_page(u: mut ui.Ui, x: f64, y: f64, w: f64, h: f64) {
+    let icons = ["search", "terminal", "review", "globe"]
+    let names = ["palette", "term", "review-open", "browser"]
+    let side = 72.0
+    let gap = 14.0
+    var left = x + w / 2.0 - side * 2.0 - gap * 1.5
+    let top = y + h / 2.0 - side / 2.0 - 20.0
+    for i in 0..4 {
+        let k = 7000600 + i
+        if ui.press(mut u, k, left, top, side, side) { ui.order(mut u, names[i], "", 0) }
+        let here = ui.over(u, k, left, top, side, side)
+        let lit = ui.ease_from(mut u, k + 10, 0.0, ui.flag(here), 20.0)
+        ui.rect(left, top, side, side, 20.0, ui.alpha(u.t.ink, 0.045 + 0.05 * lit))
+        ui.icon(icons[i], left + side / 2.0, top + side / 2.0, 26.0, ui.mix(u.t.soft, u.t.ink, lit))
+        left += side + gap
+    }
+}

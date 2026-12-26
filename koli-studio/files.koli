@@ -1,0 +1,232 @@
+// L'albero dei file: le cartelle si leggono quando si aprono.
+use fs
+use map
+use "ui.koli"
+use "field.koli"
+use "syntax.koli"
+use "project.koli"
+
+struct Node {
+    name: str,
+    // Dal progetto, senza `/` in fondo.
+    path: str,
+    deep: i64,
+    dir: bool,
+    open: bool,
+}
+
+struct Tree {
+    root: str,
+    nodes: [Node],
+    roll: ui.Scroll,
+    // Un nome da scrivere: 0 niente, 1 un file, 2 una cartella; e dove nasce.
+    naming: i64,
+    where: str,
+    box: field.Field,
+}
+
+fn new(root: str) -> Tree {
+    var t = Tree(root: root, nodes: [], roll: ui.scroll(), naming: 0, where: "", box: field.new(true))
+    if root != "" { refresh(mut t) }
+    return t
+}
+
+// Rilegge le cartelle aperte.
+fn refresh(t: mut Tree) {
+    var opened = map.text()
+    for n in t.nodes {
+        if n.dir and n.open { map.set(mut opened, n.path, 1) }
+    }
+    var out: [Node] = []
+    fill(mut out, t.root, "", 0, opened)
+    t.nodes = out
+}
+
+fn fill(out: mut [Node], root: str, dir: str, deep: i64, opened: map.Text) {
+    var full = root
+    if dir != "" { full = root + "/" + dir }
+    let names = ui.list_files(full) else return
+    for entry in names {
+        let is_dir = ends_with(entry, "/")
+        var name = entry
+        if is_dir { name = slice(entry, 0, len(entry) - 1) }
+        var path = name
+        if dir != "" { path = dir + "/" + name }
+        let open_now = is_dir and map.has(opened, path)
+        push(mut out, Node(name: name, path: path, deep: deep, dir: is_dir, open: open_now))
+        if open_now { fill(mut out, root, path, deep + 1, opened) }
+    }
+}
+
+fn toggle(t: mut Tree, i: i64) {
+    t.nodes[i].open = not t.nodes[i].open
+    if not t.nodes[i].open {
+        // Via tutto ciò che sta dentro.
+        let deep = t.nodes[i].deep
+        var j = i + 1
+        while j < len(t.nodes) and t.nodes[j].deep > deep { j += 1 }
+        let gone = j - i - 1
+        var k = i + 1
+        while k + gone < len(t.nodes) {
+            swap(mut t.nodes, k, k + gone)
+            k += 1
+        }
+        for _ in 0..gone { pop(mut t.nodes) }
+        return
+    }
+    let at = t.nodes[i]
+    var inner: [Node] = []
+    let none_open = map.text()
+    fill(mut inner, t.root, at.path, at.deep + 1, none_open)
+    let more = len(inner)
+    if more == 0 { return }
+    for n in inner { push(mut t.nodes, n) }
+    // I nuovi sono in fondo: si portano al loro posto girando il tratto.
+    turn(mut t.nodes, i + 1, len(t.nodes) - more)
+    turn(mut t.nodes, len(t.nodes) - more, len(t.nodes))
+    turn(mut t.nodes, i + 1, len(t.nodes))
+}
+
+fn turn(a: mut [Node], from: i64, to: i64) {
+    var i = from
+    var j = to - 1
+    while i < j {
+        swap(mut a, i, j)
+        i += 1
+        j -= 1
+    }
+}
+
+// Apre le cartelle fino a `path`.
+fn reveal(t: mut Tree, path: str) {
+    var i = 0
+    while i < len(t.nodes) {
+        if t.nodes[i].dir and not t.nodes[i].open and starts_with(path, t.nodes[i].path + "/") { toggle(mut t, i) }
+        i += 1
+    }
+}
+
+fn start_naming(t: mut Tree, kind: i64, current: str) {
+    t.naming = kind
+    field.clear(mut t.box)
+    t.where = ""
+    let slash = last_slash(current)
+    if slash > 0 { t.where = slice(current, 0, slash) }
+}
+
+fn last_slash(s: str) -> i64 {
+    var i = len(s) - 1
+    while i >= 0 and s[i] != '/' { i -= 1 }
+    return i
+}
+
+// Crea il file o la cartella. Ritorna il percorso del file da aprire, o niente.
+fn create(t: mut Tree) -> str {
+    let name = trim(t.box.body)
+    let kind = t.naming
+    t.naming = 0
+    if name == "" { return "" }
+    var path = name
+    if t.where != "" { path = t.where + "/" + name }
+    let full = t.root + "/" + path
+    if fs.exists(full) { return "" }
+    if kind == 2 {
+        fs.make_dir(full) else return ""
+        refresh(mut t)
+        return ""
+    }
+    let slash = last_slash(full)
+    fs.make_dir(slice(full, 0, slash)) else return ""
+    fs.write_file(full, "") else return ""
+    refresh(mut t)
+    reveal(mut t, path)
+    return full
+}
+
+// Disegna l'albero; `current` è il file aperto, dal progetto.
+fn show(u: mut ui.Ui, t: mut Tree, w: project.Work, x: f64, y: f64, wide: f64, h: f64, current: str) {
+    let k = ui.id(20, 0)
+    let tall = 28.0
+    let top_h = 40.0
+    // In cima, a destra, un file nuovo e una cartella nuova.
+    if ui.button_sized(mut u, k + 900000, "file-new", x + wide - 50.0, y + 22.0, 26.0, 16.0, u.t.faint) {
+        start_naming(mut t, 1, current)
+        u.focus = k + 900010
+    }
+    if ui.button_sized(mut u, k + 900001, "folder-new", x + wide - 22.0, y + 22.0, 26.0, 16.0, u.t.faint) {
+        start_naming(mut t, 2, current)
+        u.focus = k + 900010
+    }
+    let name = project.name_of(t.root)
+    ui.line_of(name, x + 16.0, y + 22.0, wide - 90.0, 1, 12.5, u.t.soft, u.t.card)
+    var from = y + top_h
+    if t.naming != 0 {
+        var sign = "file"
+        if t.naming == 2 { sign = "folder" }
+        ui.rect(x + 8.0, from, wide - 16.0, 30.0, 8.0, u.t.hover)
+        ui.icon(sign, x + 24.0, from + 15.0, 16.0, u.t.soft)
+        let done = field.show(mut u, mut t.box, k + 900010, x + 40.0, from + 4.0, wide - 60.0, 22.0, 0, 13.0, 22.0)
+        let lost = u.focus != k + 900010
+        if done == 2 {
+            let made = create(mut t)
+            u.focus = 0
+            if made != "" { ui.order(mut u, "open", made, 0) }
+            ui.order(mut u, "scan", "", 0)
+        } else if ui.hit(mut u, 2, 0) or lost {
+            t.naming = 0
+        }
+        from += 36.0
+    }
+    let room = y + h - from
+    let n = len(t.nodes)
+    let size = to_f64(n) * tall + 12.0
+    ui.roll(mut u, mut t.roll, k, x, from, wide, room, size)
+    ui.enter(mut u, x, from, wide, room)
+    let first = max(0, to_i64(t.roll.at / tall) - 1)
+    let last = min(n, first + to_i64(room / tall) + 3)
+    var flip = -1
+    for i in first..last {
+        let e = t.nodes[i]
+        let top = from + to_f64(i) * tall - t.roll.at
+        let middle = top + tall / 2.0
+        if ui.press(mut u, k + i, x + 8.0, top, wide - 16.0, tall) {
+            if e.dir {
+                flip = i
+            } else {
+                ui.order(mut u, "open", t.root + "/" + e.path, 0)
+            }
+        }
+        let here = ui.over(u, k + i, x + 8.0, top, wide - 16.0, tall)
+        let chosen = e.path == current and not e.dir
+        if chosen { ui.rect(x + 8.0, top, wide - 16.0, tall, 8.0, u.t.hover) }
+        ui.glow(mut u, k + i, x + 8.0, top, wide - 16.0, tall, 8.0, here and not chosen)
+        let left = x + 20.0 + to_f64(e.deep) * 14.0
+        var tone = u.t.soft
+        if chosen { tone = u.t.ink }
+        let changed = change_kind(w, e)
+        if changed == 1 { tone = u.t.good }
+        if changed == 0 { tone = u.t.warn }
+        if e.dir {
+            var sign = "folder"
+            if e.open { sign = "folder-open" }
+            ui.icon(sign, left + 5.0, middle, 16.0, u.t.soft)
+        } else {
+            ui.icon(syntax.icon_of(e.name), left + 5.0, middle, 15.0, u.t.leaf)
+        }
+        ui.line_of(e.name, left + 21.0, middle, x + wide - 18.0 - left - 21.0, 0, 13.0, tone, u.t.card)
+    }
+    ui.leave(mut u)
+    ui.bar(mut u, mut t.roll, k + 900020, x, from, wide, room, size)
+    if flip >= 0 { toggle(mut t, flip) }
+}
+
+// 0 modificato, 1 nuovo, -1 com'era; una cartella chiusa mostra ciò che ha dentro.
+fn change_kind(w: project.Work, e: Node) -> i64 {
+    var out = -1
+    for c in w.changes {
+        if c.kind == 2 { continue }
+        if not e.dir and c.name == e.path { return c.kind }
+        if e.dir and not e.open and starts_with(c.name, e.path + "/") { out = 0 }
+    }
+    return out
+}

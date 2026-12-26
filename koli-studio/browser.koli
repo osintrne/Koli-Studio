@@ -1,0 +1,419 @@
+// Il browser dello studio: una pagina vera, nel pannello a destra. La usa chi sta al
+// computer con il mouse e la tastiera, e la usano gli agenti con i loro strumenti.
+use fs
+use json
+use text
+use "ui.koli"
+use "field.koli"
+use "mark.koli"
+
+extern "desktop" {
+    fn web_find() -> str?
+    fn web_open(home: str, w: i64, h: i64, scale: f64) -> !
+    fn web_close()
+    fn web_state() -> [str]
+    fn web_size(w: i64, h: i64, scale: f64)
+    fn web_call(method: str, params: str) -> i64
+    fn web_answer(id: i64) -> str?
+    fn web_notes() -> [str]
+    fn web_frame(id: i64) -> i64
+    fn web_shape() -> [f64]
+}
+
+struct View {
+    // L'immagine della pagina, o -1.
+    pic: i64,
+    // Quanto è grande la pagina adesso, in unità sue.
+    w: i64,
+    h: i64,
+    scale: f64,
+    box: field.Field,
+    // L'ultimo stato conosciuto: 0 chiuso, 1 si apre, 2 carica, 3 pronto.
+    state: i64,
+    url: str,
+    title: str,
+    wrong: str,
+    // Un indirizzo da aprire appena è pronto.
+    wanted: str,
+    // Ciò che ha scritto nella console.
+    notes: [str],
+    // I tasti del mouse premuti sulla pagina.
+    held: bool,
+    // Dove un agente ha appena premuto, e quando.
+    mark_x: f64,
+    mark_y: f64,
+    marked: f64,
+    // La cartella in cui tiene i suoi dati, e quella del progetto: un nome di file si cerca lì.
+    home: str,
+    root: str,
+    // Una finestrella aperta dalla pagina: che tipo è, cosa dice, e ciò che si risponde.
+    dialog: str,
+    asks: str,
+    reply: field.Field,
+    // La richiesta del testo scelto nella pagina, da copiare; o zero.
+    copying: i64,
+    // Se si sta scrivendo l'indirizzo, e se va ancora scelto tutto.
+    typing: bool,
+    whole: bool,
+}
+
+fn new(home: str) -> View {
+    return View(
+        pic: -1, w: 1280, h: 800, scale: 1.0, box: field.new(true), state: 0, url: "", title: "", wrong: "",
+        wanted: "", notes: [], held: false, mark_x: 0.0, mark_y: 0.0, marked: -10000.0, home: home, root: "",
+        dialog: "", asks: "", reply: field.new(true), copying: 0,
+        typing: false, whole: false
+    )
+}
+
+// Ciò che si è scritto come indirizzo: un sito, un file, un server di questo computer, o una
+// ricerca.
+fn address(given: str, root: str) -> str {
+    let s = trim(given)
+    if root != "" and not text.contains(s, "://") and s != "" {
+        let file = root + "/" + s
+        if fs.exists(file) { return "file://" + slashed(file) }
+    }
+    if starts_with(s, "http://") or starts_with(s, "https://") or starts_with(s, "file://") or starts_with(s, "about:") { return s }
+    if starts_with(s, "localhost") or starts_with(s, "127.0.0.1") { return "http://" + s }
+    if starts_with(s, "/") or (len(s) > 2 and s[1] == ':') { return "file://" + slashed(s) }
+    if text.contains(s, ".") and not text.contains(s, " ") { return "https://" + s }
+    return "https://www.google.com/search?q=" + text.replace(text.replace(text.replace(s, "&", "%26"), "#", "%23"), " ", "+")
+}
+
+// Il percorso di un file come sta in un indirizzo: comincia sempre con una barra, e i segni
+// che lì vogliono dire altro si scrivono con il loro numero.
+fn slashed(path: str) -> str {
+    var s = text.replace(path, "\\", "/")
+    for pair in ["%%25", " %20", "#%23", "?%3F"] { s = text.replace(s, slice(pair, 0, 1), slice(pair, 1, 4)) }
+    if starts_with(s, "/") { return s }
+    return "/" + s
+}
+
+// Risponde alla finestrella aperta dalla pagina.
+fn settle(v: mut View, yes: bool, said: str) {
+    if v.dialog == "" { return }
+    var body = "{\"accept\":false}"
+    if yes { body = "{\"accept\":true,\"promptText\":" + json.quote(said) + "}" }
+    let _ = web_call("Page.handleJavaScriptDialog", body)
+    v.dialog = ""
+}
+
+fn open(v: mut View, given: str) {
+    let url = address(given, v.root)
+    v.wrong = ""
+    if v.state == 0 {
+        v.wanted = url
+        v.state = 1
+        v.scale = min(2.0, ui.window_scale())
+        web_open(v.home, v.w, v.h, v.scale) else err {
+            v.wrong = err
+            v.state = 0
+        }
+        return
+    }
+    if v.state == 1 {
+        v.wanted = url
+        return
+    }
+    let _ = web_call("Page.navigate", "{\"url\":" + json.quote(url) + "}")
+}
+
+// Guarda cosa è cambiato. Ritorna true se c'è qualcosa di nuovo da mostrare.
+fn read(v: mut View) -> bool {
+    if v.state == 0 and v.wanted == "" { return false }
+    let s = web_state()
+    let state = parse_i64(s[0]) else 0
+    var fresh = state != v.state or s[1] != v.url or s[2] != v.title
+    if s[1] != v.url and s[1] != "about:blank" { field.set(mut v.box, s[1]) }
+    v.state = state
+    v.url = s[1] + ""
+    v.title = s[2] + ""
+    if s[4] != v.dialog {
+        fresh = true
+        field.clear(mut v.reply)
+    }
+    v.dialog = s[4] + ""
+    v.asks = s[5] + ""
+    if s[3] != "" { v.wrong = s[3] + "" }
+    if v.state >= 2 and v.wanted != "" {
+        let url = v.wanted
+        v.wanted = ""
+        let _ = web_call("Page.navigate", "{\"url\":" + json.quote(url) + "}")
+    }
+    for row in web_notes() { push(mut v.notes, row) }
+    if v.copying > 0 {
+        if let got = web_answer(v.copying) {
+            v.copying = 0
+            let d = json.parse(got) else return fresh
+            let one = json.get(d, json.root(d), "result") else return fresh
+            let value = json.get(d, one, "value") else return fresh
+            let said = json.as_str(d, value) else ""
+            if said != "" { ui.set_clipboard(said) }
+        }
+    }
+    while len(v.notes) > 200 {
+        var rest: [str] = []
+        for i in 100..len(v.notes) { push(mut rest, v.notes[i]) }
+        v.notes = rest
+    }
+    if v.state >= 2 {
+        let before = v.pic
+        v.pic = web_frame(v.pic)
+        if v.pic != before { fresh = true }
+    }
+    return fresh
+}
+
+fn number(v: f64) -> str {
+    return to_str(to_i64(v * 10.0) / 10) + "." + to_str(abs(to_i64(v * 10.0) % 10))
+}
+
+fn mouse(kind: str, x: f64, y: f64, button: str, clicks: i64, mods: i64) {
+    var flags = 0
+    if bit_and(mods, 1) == 1 { flags += 8 }
+    if bit_and(mods, 2) == 2 { flags += 2 }
+    if bit_and(mods, 4) == 4 { flags += 1 }
+    var body = "{\"type\":\"" + kind + "\",\"x\":" + number(x) + ",\"y\":" + number(y) + ",\"modifiers\":" + to_str(flags)
+    if button != "" { body = body + ",\"button\":\"" + button + "\",\"clickCount\":" + to_str(clicks) }
+    if kind == "mouseMoved" and button == "left" { body = body + ",\"buttons\":1" }
+    let _ = web_call("Input.dispatchMouseEvent", body + "}")
+}
+
+// Un tasto premuto e lasciato: il nome che gli dà il browser, il suo numero e la lettera.
+fn tap(name: str, code: i64, letter: str, mods: i64) {
+    var flags = 0
+    if bit_and(mods, 1) == 1 { flags += 8 }
+    if bit_and(mods, 2) == 2 { flags += 2 }
+    if bit_and(mods, 4) == 4 { flags += 1 }
+    var body = "\"key\":" + json.quote(name) + ",\"code\":" + json.quote(name) + ",\"windowsVirtualKeyCode\":" + to_str(code) + ",\"modifiers\":" + to_str(flags)
+    if letter != "" {
+        let _ = web_call("Input.dispatchKeyEvent", "{\"type\":\"keyDown\"," + body + ",\"text\":" + json.quote(letter) + "}")
+    } else {
+        let _ = web_call("Input.dispatchKeyEvent", "{\"type\":\"rawKeyDown\"," + body + "}")
+    }
+    let _ = web_call("Input.dispatchKeyEvent", "{\"type\":\"keyUp\"," + body + "}")
+}
+
+// Il testo scelto nella pagina, anche dentro una casella.
+fn chosen_text() -> str {
+    return "(()=>{const e=document.activeElement;if(e&&'selectionStart'in e&&e.selectionStart!==null)return e.value.slice(e.selectionStart,e.selectionEnd);return String(getSelection())})()"
+}
+
+struct Key {
+    name: str,
+    code: i64,
+    letter: str,
+}
+
+// Il tasto `k` dello studio come lo chiama il browser; il numero è 0 se non è uno di questi.
+fn key_of(k: i64) -> Key {
+    return match k {
+        1 => Key(name: "Enter", code: 13, letter: "\r")
+        2 => Key(name: "Escape", code: 27, letter: "")
+        3 => Key(name: "Backspace", code: 8, letter: "")
+        4 => Key(name: "Delete", code: 46, letter: "")
+        5 => Key(name: "Tab", code: 9, letter: "")
+        6 => Key(name: "ArrowLeft", code: 37, letter: "")
+        7 => Key(name: "ArrowRight", code: 39, letter: "")
+        8 => Key(name: "ArrowUp", code: 38, letter: "")
+        9 => Key(name: "ArrowDown", code: 40, letter: "")
+        10 => Key(name: "Home", code: 36, letter: "")
+        11 => Key(name: "End", code: 35, letter: "")
+        12 => Key(name: "PageUp", code: 33, letter: "")
+        13 => Key(name: "PageDown", code: 34, letter: "")
+        else => Key(name: "", code: 0, letter: "")
+    }
+}
+
+fn show(u: mut ui.Ui, v: mut View, k: i64, x: f64, y: f64, w: f64, h: f64) {
+    // In cima: indietro, avanti, ricarica e l'indirizzo.
+    let head = 46.0
+    let line = y + head / 2.0
+    if ui.button_sized(mut u, k + 100, "back", x + 24.0, line, 28.0, 17.0, u.t.soft) { let _ = web_call("Runtime.evaluate", "{\"expression\":\"history.back()\"}") }
+    if ui.button_sized(mut u, k + 101, "forward", x + 56.0, line, 28.0, 17.0, u.t.soft) { let _ = web_call("Runtime.evaluate", "{\"expression\":\"history.forward()\"}") }
+    if v.state == 1 or v.state == 2 {
+        ui.busy(u, x + 88.0, line)
+    } else if ui.button_sized(mut u, k + 102, "reload", x + 88.0, line, 28.0, 17.0, u.t.soft) {
+        if v.state >= 2 {
+            let _ = web_call("Page.reload", "{}")
+        } else if v.url != "" {
+            let url = v.url
+            open(mut v, url)
+        }
+    }
+    let bx = x + 112.0
+    let bw = w - 112.0 - 50.0
+    ui.rect(bx, line - 15.0, bw, 30.0, 15.0, ui.alpha(u.t.ink, 0.06))
+    let done = field.show(mut u, mut v.box, k + 1, bx + 15.0, line - 11.0, bw - 30.0, 22.0, 0, 13.0, 22.0)
+    // Entrare nell'indirizzo lo sceglie tutto, come nei browser; trascinando se ne prende un pezzo.
+    if u.focus != k + 1 {
+        v.typing = false
+    } else if not v.typing {
+        v.typing = true
+        v.whole = true
+    }
+    if v.whole and u.active != k + 1 {
+        v.whole = false
+        if v.box.at == v.box.from {
+            v.box.from = 0
+            v.box.at = len(v.box.body)
+            u.moving = true
+        }
+    }
+    if done == 2 {
+        let url = v.box.body
+        open(mut v, url)
+        u.focus = k
+    }
+    if ui.button_sized(mut u, k + 103, "external", x + w - 26.0, line, 28.0, 16.0, u.t.soft) and v.url != "" { ui.visit(v.url) }
+    let top = y + head
+    let room = h - head
+    // La pagina prende la misura del pannello.
+    let want_w = to_i64(max(320.0, w))
+    let want_h = to_i64(max(240.0, room))
+    let scale = min(2.0, ui.window_scale())
+    if (want_w != v.w or want_h != v.h or scale != v.scale) and u.active == 0 {
+        v.w = want_w
+        v.h = want_h
+        v.scale = scale
+        if v.state >= 1 { web_size(v.w, v.h, scale) }
+    }
+    if v.pic < 0 or v.state == 0 {
+        if v.wrong != "" {
+            ui.icon("warning", x + w / 2.0, top + room / 2.0 - 16.0, 28.0, u.t.warn)
+            ui.line_of(v.wrong, x + w / 2.0 - ui.text_width(v.wrong, 0, 13.0) / 2.0, top + room / 2.0 + 20.0, w, 0, 13.0, u.t.soft, u.t.card)
+        } else if v.state == 0 {
+            ui.icon("globe", x + w / 2.0, top + room / 2.0, 44.0, ui.alpha(u.t.ink, 0.12))
+        } else {
+            ui.lattice(x + w / 2.0 - 17.0, top + room / 2.0 - 17.0, 9.0, 3.5, ui.alpha(u.t.ink, 0.4))
+        }
+        return
+    }
+    ui.enter(mut u, x, top, w, room)
+    let size = ui.picture_size(v.pic)
+    // Mentre si ridimensiona l'ultima immagine resta delle sue misure. Se la sua nitidezza non
+    // è quella dello schermo, perché la finestra ha cambiato monitor, conta la misura della pagina.
+    var pw = to_f64(size[0]) / v.scale
+    var ph = to_f64(size[1]) / v.scale
+    let shape = web_shape()
+    if shape[0] > 0.0 and abs(pw - shape[0]) > 2.0 {
+        pw = shape[0]
+        ph = shape[1]
+    }
+    ui.picture(v.pic, x, top, pw, ph, 0.0)
+    // Un cerchio che si apre dove un agente ha premuto.
+    let since = u.now - v.marked
+    if since < 700.0 {
+        let p = since / 700.0
+        ui.dot(x + v.mark_x, top + v.mark_y, 6.0 + 22.0 * p, ui.alpha(u.t.accent, 0.45 * (1.0 - p)))
+        ui.dot(x + v.mark_x, top + v.mark_y, 5.0, ui.alpha(u.t.accent, 1.0 - p))
+        u.moving = true
+    }
+    if v.dialog != "" {
+        ask(mut u, mut v, k, x, top, w)
+        ui.leave(mut u)
+        return
+    }
+    let here = ui.over(u, k, x, top, w, room)
+    let px = u.mx - x
+    let py = u.my - top
+    if here and u.pressed {
+        u.focus = k
+        u.active = k
+        u.pressed = false
+        v.held = true
+        mouse("mousePressed", px, py, "left", max(1, u.clicks), u.mods)
+    } else if v.held and u.released {
+        v.held = false
+        mouse("mouseReleased", px, py, "left", max(1, u.clicks), u.mods)
+    } else if here and u.right {
+        mouse("mousePressed", px, py, "right", 1, u.mods)
+        mouse("mouseReleased", px, py, "right", 1, u.mods)
+    } else if (here or v.held) and u.dt == 0.0 {
+        var button = ""
+        if v.held { button = "left" }
+        mouse("mouseMoved", px, py, button, 0, u.mods)
+    }
+    if here and (u.wheel != 0.0 or u.wheel_x != 0.0) {
+        let _ = web_call("Input.dispatchMouseEvent", "{\"type\":\"mouseWheel\",\"x\":" + number(px) + ",\"y\":" + number(py) + ",\"deltaX\":" + number(0.0 - u.wheel_x) + ",\"deltaY\":" + number(0.0 - u.wheel) + "}")
+        u.wheel = 0.0
+        u.wheel_x = 0.0
+    }
+    ui.leave(mut u)
+    if u.focus != k { return }
+    // La tastiera va alla pagina.
+    if u.typed != "" {
+        let _ = web_call("Input.insertText", "{\"text\":" + json.quote(u.typed) + "}")
+        u.typed = ""
+    }
+    if u.key != 0 {
+        let e = key_of(u.key)
+        if e.code > 0 {
+            tap(e.name, e.code, e.letter, u.mods)
+            u.key = 0
+        } else if u.mods == 2 and u.key == 'V' {
+            let _ = web_call("Input.insertText", "{\"text\":" + json.quote(ui.clipboard_text()) + "}")
+            u.key = 0
+        } else if u.mods == 2 and (u.key == 'A' or u.key == 'C' or u.key == 'X' or u.key == 'Z') {
+            if u.key == 'C' or u.key == 'X' { v.copying = web_call("Runtime.evaluate", "{\"expression\":" + json.quote(chosen_text()) + ",\"returnByValue\":true}") }
+            let name = match u.key {
+                'A' => "selectAll"
+                'C' => "copy"
+                'X' => "cut"
+                else => "undo"
+            }
+            let _ = web_call("Input.dispatchKeyEvent", "{\"type\":\"keyDown\",\"key\":\"" + text.lower(chr(u.key)) + "\",\"windowsVirtualKeyCode\":" + to_str(u.key) + ",\"modifiers\":2,\"commands\":[\"" + name + "\"]}")
+            u.key = 0
+        }
+    }
+}
+
+// La finestrella aperta dalla pagina: finché non si risponde la pagina è ferma.
+fn ask(u: mut ui.Ui, v: mut View, k: i64, x: f64, y: f64, w: f64) {
+    let wide = min(400.0, w - 40.0)
+    let page = mark.build(v.asks, wide - 40.0)
+    let typing = v.dialog == "prompt"
+    var h = page.high + 78.0
+    if typing { h += 44.0 }
+    let born = ui.ease_from(mut u, k + 110, 0.0, 1.0, 20.0)
+    let left = x + (w - wide) / 2.0
+    let top = y + 24.0 - (1.0 - born) * 10.0
+    ui.dim(born)
+    ui.sheet(u, left, top, wide, h, 18.0)
+    let link = mark.show(mut u, page, k + 200, left + 20.0, top + 18.0, y, y + 2000.0)
+    if link != "" { ui.order(mut u, "link", link, 0) }
+    // Chi stava usando la pagina risponde con la tastiera, senza cercare la casella.
+    if typing and u.focus == k { u.focus = k + 2 }
+    var done = 0
+    if u.focus == k or u.focus == k + 2 {
+        if ui.hit(mut u, 2, 0) {
+            settle(mut v, v.dialog == "alert", "")
+            u.focus = k
+            ui.undim()
+            return
+        }
+    }
+    if u.focus == k {
+        if ui.hit(mut u, 1, 0) { done = 2 }
+    }
+    if typing {
+        let line = top + page.high + 26.0
+        ui.rect(left + 16.0, line, wide - 32.0, 34.0, 12.0, ui.alpha(u.t.ink, 0.07))
+        done = field.show(mut u, mut v.reply, k + 2, left + 28.0, line + 6.0, wide - 56.0, 22.0, 0, 13.5, 22.0)
+    }
+    let foot = top + h - 28.0
+    let grey = ui.cover(u.t.float, ui.alpha(u.t.ink, 0.12))
+    let said = v.reply.body
+    if ui.round_button(mut u, k + 111, "check", left + wide - 30.0, foot, 16.0, u.t.ink, u.t.float) or done == 2 {
+        settle(mut v, true, said)
+        if u.focus == k + 2 { u.focus = k }
+    } else if v.dialog != "alert" {
+        if ui.round_button(mut u, k + 112, "close", left + wide - 72.0, foot, 16.0, grey, u.t.bad) {
+            settle(mut v, false, "")
+            if u.focus == k + 2 { u.focus = k }
+        }
+    }
+    ui.undim()
+    if v.dialog == "" { ui.set_value(mut u, k + 110, 0.0) }
+}

@@ -1,0 +1,540 @@
+// Le conversazioni: chi ci lavora, cosa si sono detti e cosa succede quando qualcuno
+// finisce. Come si vedono sta in `view.koli`, la casella dove si scrive in `box.koli`.
+use fs
+use text
+use "ui.koli"
+use "field.koli"
+use "mark.koli"
+use "agent.koli"
+use "engine.koli"
+
+// Un file o un'immagine attaccati a un messaggio.
+struct Pin {
+    path: str,
+    // L'immagine da mostrare, o -1.
+    pic: i64,
+    w: f64,
+    h: f64,
+}
+
+struct Message {
+    // Chi parla: -1 chi usa lo studio, 0, 1 e 2 un servizio, 3 il compilatore koli.
+    who: i64,
+    // Se la domanda viene da un altro agente, il suo logo.
+    from: str,
+    reply: agent.Reply,
+    // Se si vedono i passi.
+    open: bool,
+    began: i64,
+    // Quanto è durata, in millisecondi; -1 finché l'agente lavora.
+    took: i64,
+    page: mark.Page,
+    // La pagina dell'errore, se c'è, e quelle dei pensieri e di ciò che ha detto tra un passo
+    // e l'altro: una per passo.
+    wrong: mark.Page,
+    pages: [mark.Page],
+    // Il piano da approvare, quando c'è.
+    plan: mark.Page,
+    pins: [Pin],
+}
+
+struct Talk {
+    // Un nome solo suo, che gli altri agenti usano per scriverle.
+    id: str,
+    title: str,
+    // La cartella in cui si lavora.
+    project: str,
+    // Chi ci lavora, uno o due, e i loro processi.
+    seats: [agent.Seat],
+    runs: [agent.Run],
+    // Il compilatore, quando serve.
+    aside: agent.Run,
+    // Cosa può fare senza chiedere: "ask", "edit", "plan", "auto" o "free".
+    mode: str,
+    messages: [Message],
+    when: i64,
+    // Finita mentre si guardava altro.
+    unread: bool,
+    box: field.Field,
+    roll: ui.Scroll,
+    follow: bool,
+    pins: [Pin],
+    // Ciò che si è scritto mentre lavorava, in fila.
+    queue: [str],
+    // In due: a che giro si è, e cosa si era chiesto.
+    round: i64,
+    wish: str,
+    // La conversazione da cui è nata, se l'ha creata un agente.
+    parent: str,
+    // Se può usare lo schermo: 0 non ha ancora chiesto, 1 sì, 2 no.
+    hand: i64,
+    // Ciò che si è detto di sì per tutta la conversazione: il terminale, i siti.
+    trusts: [str],
+    // I file nati in questo turno; se la cartella era vuota basta il primo per dire che sta
+    // nascendo un progetto.
+    born: [str],
+    empty: bool,
+    big: bool,
+}
+
+// Ciò che vale per tutte le conversazioni. La lista sta a parte, in `talks`: così se ne può
+// disegnare una mentre si cambia il resto.
+struct Chats {
+    // La conversazione aperta; -1 è quella nuova, ancora vuota.
+    now: i64,
+    services: [agent.Service],
+    // L'ultima scelta per ogni servizio: modello e impegno.
+    tastes: [agent.Seat],
+    // Gli strumenti di Claude Code spenti.
+    off: [str],
+    // La conversazione da togliere, chiesta una volta: serve la conferma.
+    armed: i64,
+    serial: i64,
+}
+
+fn new_run_list(n: i64) -> [agent.Run] {
+    var out: [agent.Run] = []
+    for i in 0..n { push(mut out, agent.idle()) }
+    return out
+}
+
+fn new_talk(id: str, project: str, seats: [agent.Seat], mode: str) -> Talk {
+    return Talk(
+        id: id, title: "", project: project, seats: copy(seats), runs: new_run_list(len(seats)), aside: agent.idle(),
+        mode: mode, messages: [], when: 0, unread: false, box: field.new(false), roll: ui.scroll(), follow: true,
+        pins: [], queue: [], round: 0, wish: "", parent: "", hand: 0, trusts: [], born: [], empty: false, big: false
+    )
+}
+
+fn seat(who: i64) -> agent.Seat {
+    return agent.Seat(who: who, model: "", level: "", session: "", fork: false)
+}
+
+fn new() -> Chats {
+    return Chats(now: -1, services: engine.services(), tastes: [seat(0), seat(1), seat(2)], off: [], armed: -1, serial: 0)
+}
+
+// Il primo servizio installato, o Claude Code.
+fn first_service(c: Chats) -> i64 {
+    for i in 0..len(c.services) {
+        if c.services[i].path != "" { return i }
+    }
+    return 0
+}
+
+fn new_id(c: mut Chats, now: i64) -> str {
+    c.serial += 1
+    return "s" + to_str(now % 100000000) + to_str(c.serial)
+}
+
+fn pin(path: str) -> Pin {
+    var p = Pin(path: path, pic: -1, w: 0.0, h: 0.0)
+    let low = text.lower(path)
+    for end in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"] {
+        if not ends_with(low, end) { continue }
+        let id = ui.picture_open(-1, path) else return p
+        let size = ui.picture_size(id)
+        p.pic = id
+        p.w = to_f64(size[0])
+        p.h = to_f64(size[1])
+        return p
+    }
+    return p
+}
+
+fn paths_of(pins: [Pin]) -> [str] {
+    var out: [str] = []
+    for p in pins { push(mut out, p.path) }
+    return out
+}
+
+fn message(who: i64, body: str, now: i64) -> Message {
+    var r = agent.blank()
+    r.body = body
+    return Message(
+        who: who, from: "", reply: r, open: false, began: now, took: 0, page: mark.empty(), wrong: mark.empty(),
+        pages: [], plan: mark.empty(), pins: []
+    )
+}
+
+// Se in `t` qualcuno sta lavorando.
+fn working(t: Talk) -> bool {
+    if t.aside.job >= 0 { return true }
+    for r in t.runs {
+        if r.busy { return true }
+    }
+    return false
+}
+
+// Se qualcuno aspetta una risposta da chi usa lo studio.
+fn asking(t: Talk) -> bool {
+    let last = len(t.messages) - 1
+    if last < 0 { return false }
+    return len(t.messages[last].reply.asks) > 0
+}
+
+fn any_working(talks: [Talk]) -> bool {
+    for t in talks {
+        if working(t) { return true }
+    }
+    return false
+}
+
+fn find_talk(talks: [Talk], id: str) -> i64 {
+    for i in 0..len(talks) {
+        if talks[i].id == id { return i }
+    }
+    return -1
+}
+
+// La prima riga, senza spezzare una lettera.
+fn title_of(body: str) -> str {
+    let rows = split(trim(body), "\n")
+    let row = trim(rows[0])
+    if len(row) <= 80 { return row }
+    var end = 80
+    while end > 0 and row[end] >= 128 and row[end] < 192 { end -= 1 }
+    return slice(row, 0, end)
+}
+
+// Apre la conversazione `k`, o una nuova con -1.
+fn go(c: mut Chats, talks: mut [Talk], k: i64) {
+    c.now = min(k, len(talks) - 1)
+    c.armed = -1
+    if c.now >= 0 {
+        talks[c.now].unread = false
+        talks[c.now].follow = true
+    }
+}
+
+fn shut(t: mut Talk) {
+    for i in 0..len(t.runs) { engine.close(mut t.runs[i]) }
+    engine.close(mut t.aside)
+}
+
+fn remove(c: mut Chats, talks: mut [Talk], k: i64) {
+    shut(mut talks[k])
+    var i = k
+    while i + 1 < len(talks) {
+        swap(mut talks, i, i + 1)
+        i += 1
+    }
+    pop(mut talks)
+    if c.now == k {
+        c.now = -1
+    } else if c.now > k {
+        c.now -= 1
+    }
+    c.armed = -1
+}
+
+// Porta in cima la conversazione `k`, che è la più recente.
+fn lift(c: mut Chats, talks: mut [Talk], k: i64) {
+    var i = k
+    while i > 0 {
+        swap(mut talks, i, i - 1)
+        i -= 1
+    }
+    if c.now == k {
+        c.now = 0
+    } else if c.now >= 0 and c.now < k {
+        c.now += 1
+    }
+}
+
+// Mette nella conversazione ciò che si è scritto. Ritorna il testo, o niente se non c'è
+// niente da mandare adesso: mentre qualcuno lavora si mette in fila.
+fn take(c: mut Chats, talks: mut [Talk], fresh: mut Talk, now: i64) -> str {
+    if c.now < 0 {
+        let body = trim(fresh.box.body)
+        if body == "" { return "" }
+        var t = new_talk(new_id(mut c, now), fresh.project, fresh.seats, fresh.mode)
+        t.title = title_of(body)
+        t.when = now
+        var m = message(-1, body, now)
+        m.pins = copy(fresh.pins)
+        push(mut t.messages, m)
+        push(mut talks, t)
+        c.now = len(talks) - 1
+        field.clear(mut fresh.box)
+        fresh.pins = []
+        // La prossima comincia da una persona sola.
+        fresh.seats = [fresh.seats[0]]
+        fresh.runs = new_run_list(1)
+    } else {
+        let k = c.now
+        let body = trim(talks[k].box.body)
+        if body == "" { return "" }
+        field.clear(mut talks[k].box)
+        if working(talks[k]) {
+            push(mut talks[k].queue, body)
+            return ""
+        }
+        put(mut talks[k], body, "", now)
+    }
+    let k = c.now
+    lift(mut c, mut talks, k)
+    let n = len(talks[0].messages)
+    return talks[0].messages[n - 1].reply.body
+}
+
+// Aggiunge una domanda; `from` è il logo di chi la fa, se non è chi usa lo studio.
+fn put(t: mut Talk, body: str, from: str, now: i64) {
+    var m = message(-1, body, now)
+    m.from = from
+    if from == "" {
+        m.pins = copy(t.pins)
+        t.pins = []
+    }
+    push(mut t.messages, m)
+    t.when = now
+    t.follow = true
+    if t.title == "" { t.title = title_of(body) }
+}
+
+// Il messaggio che l'agente `who` riempirà.
+fn expect(t: mut Talk, who: i64, now: i64) {
+    var m = message(who, "", now)
+    m.took = -1
+    // Le cose ancora da fare restano in vista.
+    let last = len(t.messages) - 1
+    for back in 0..min(3, last + 1) {
+        let old = t.messages[last - back].reply.todos
+        if len(old) == 0 { continue }
+        var left = false
+        for d in old {
+            if d.state < 2 { left = true }
+        }
+        if left and len(m.reply.todos) == 0 { m.reply.todos = copy(old) }
+    }
+    push(mut t.messages, m)
+    t.born = []
+    t.big = false
+}
+
+fn answer(t: mut Talk, who: i64, body: str, failed: str, now: i64) {
+    var m = message(who, body, now)
+    m.reply.failed = failed
+    push(mut t.messages, m)
+}
+
+// Dà una domanda a chi siede al posto `at`.
+fn ask(c: mut Chats, t: mut Talk, at: i64, setup: engine.Setup, body: str, pins: [str], now: i64) {
+    let who = t.seats[at].who
+    if c.services[who].path == "" {
+        // Magari è stato installato nel frattempo.
+        let found = ui.find_program(c.services[who].command) else ""
+        c.services[who].path = found
+    }
+    expect(mut t, who, now)
+    let last = len(t.messages) - 1
+    if c.services[who].path == "" {
+        t.messages[last].took = 0
+        t.messages[last].reply.failed = "install"
+        return
+    }
+    if t.runs[at].job >= 0 {
+        let here = t.seats[at]
+        let fits = engine.tune(mut t.runs[at], here, setup.mode, setup.off)
+        if fits and t.runs[at].cwd == setup.cwd {
+            engine.send(mut t.runs[at], body, pins)
+            return
+        }
+        engine.close(mut t.runs[at])
+    }
+    let run = engine.start(c.services[who], t.seats[at], setup, body, pins) else err {
+        t.messages[last].took = 0
+        t.messages[last].reply.failed = err
+        return
+    }
+    t.runs[at] = run
+}
+
+// Cosa è successo in un giro di lettura.
+struct News {
+    // Se c'è qualcosa di nuovo da disegnare.
+    changed: bool,
+    // Le conversazioni in cui qualcuno ha appena finito, e a quale posto siede.
+    done: [str],
+    places: [i64],
+    // Se in quella che si guarda sta nascendo del codice.
+    code: bool,
+}
+
+// Fa avanzare tutte le risposte.
+fn advance(c: mut Chats, talks: mut [Talk], now: i64) -> News {
+    var out = News(changed: false, done: [], places: [], code: false)
+    for i in 0..len(talks) {
+        if talks[i].aside.job >= 0 {
+            let last = len(talks[i].messages) - 1
+            var none_of = agent.Service(name: "", command: "", logo: "", path: "", models: [], commands: [], abouts: [], used: -1.0, renews: 0)
+            var r = copy(talks[i].aside)
+            let what = engine.read(mut r, mut talks[i].messages[last].reply, mut none_of)
+            talks[i].aside = r
+            if what > 0 { out.changed = true }
+            if what == 2 { talks[i].messages[last].took = now - talks[i].messages[last].began }
+        }
+        for j in 0..len(talks[i].runs) {
+            if talks[i].runs[j].job < 0 { continue }
+            let who = talks[i].seats[j].who
+            // Un turno cominciato da solo, per esempio alla fine di un lavoro in background.
+            var last = last_of(talks[i], who)
+            if last < 0 {
+                expect(mut talks[i], who, now)
+                last = len(talks[i].messages) - 1
+                talks[i].messages[last].took = 0
+            }
+            // Una copia costa poco, i testi non si copiano.
+            var r = copy(talks[i].runs[j])
+            let before = r.live.serial
+            let what = engine.read(mut r, mut talks[i].messages[last].reply, mut c.services[who])
+            talks[i].runs[j] = r
+            if what == 0 { continue }
+            out.changed = true
+            let session = talks[i].messages[last].reply.session
+            if session != "" {
+                talks[i].seats[j].session = session
+                talks[i].seats[j].fork = false
+            }
+            let grown = births(mut talks[i], last)
+            if c.now == i and (grown or talks[i].runs[j].live.serial != before) { out.code = true }
+            if what < 2 { continue }
+            if what == 3 {
+                // La versione vecchia di Antigravity: si riprova con il suo modo.
+                push(mut out.done, talks[i].id)
+                push(mut out.places, -1 - j)
+                continue
+            }
+            let m = talks[i].messages[last].began
+            talks[i].messages[last].took = max(1, now - m)
+            talks[i].messages[last].open = false
+            // Una domanda rimasta senza risposta non serve più a nessuno.
+            talks[i].messages[last].reply.asks = []
+            talks[i].when = now
+            talks[i].big = false
+            if c.now != i { talks[i].unread = true }
+            push(mut out.done, talks[i].id)
+            push(mut out.places, j)
+        }
+    }
+    return out
+}
+
+// L'ultima risposta del servizio `who`, se è l'ultima cosa detta da un agente.
+fn last_of(t: Talk, who: i64) -> i64 {
+    var i = len(t.messages) - 1
+    while i >= 0 {
+        if t.messages[i].who == who { return i }
+        i -= 1
+    }
+    return -1
+}
+
+// Conta i file nuovi del turno. Ritorna true se ne è appena nato uno.
+fn births(t: mut Talk, last: i64) -> bool {
+    var fresh = false
+    for s in copy(t.messages[last].reply.steps) {
+        if s.kind != "write" or s.path == "" or s.state == 3 or text.contains(s.path, "/.claude/plans/") { continue }
+        if (index_of(t.born, s.path) else -1) >= 0 { continue }
+        // Se c'era già non nasce: si riscrive.
+        if s.state == 0 and fs.exists(s.path) { continue }
+        push(mut t.born, s.path)
+        fresh = true
+    }
+    if len(t.born) >= 3 or (t.empty and len(t.born) > 0) { t.big = true }
+    return fresh
+}
+
+// ---- In due
+
+// Cosa si dice a chi siede al posto `to` quando tocca a lui.
+fn hand_over(c: Chats, t: Talk, to: i64) -> str {
+    let from = 1 - to
+    let name = c.services[t.seats[from].who].name
+    let last = last_of(t, t.seats[from].who)
+    var said = ""
+    var files = ""
+    if last >= 0 {
+        said = t.messages[last].reply.body
+        for s in t.messages[last].reply.steps {
+            if s.path == "" or s.state != 1 or (s.kind != "edit" and s.kind != "write") { continue }
+            if text.contains(files, "- " + s.about + "\n") { continue }
+            files = files + "- " + s.about + "\n"
+        }
+    }
+    var out = "You are working in this folder together with " + name + ", another coding agent. The user asked:\n\n<request>\n" + t.wish + "\n</request>\n\n"
+    out = out + name + " has just finished its turn and says:\n\n<message>\n" + said + "\n</message>\n"
+    if files != "" { out = out + "\nFiles it touched:\n" + files }
+    if to == 1 {
+        out = out + "\nCheck the work for real: read the files, run what can be run, and fix what is wrong yourself. "
+        out = out + "Then answer in the language of the request, briefly. If nothing is left to do, end with a last line that says only OK; "
+        out = out + "otherwise end with the short list of what " + name + " should still change."
+    } else {
+        out = out + "\nApply what is right in that review, say why if you disagree, and tell in the language of the request what you changed. "
+        out = out + "If nothing is left to do, end with a last line that says only OK."
+    }
+    return out
+}
+
+// Se l'ultima riga dice solo OK il lavoro è pronto; la riga si toglie, è per loro.
+fn settled(m: mut Message) -> bool {
+    let rows = split(trim(m.reply.body), "\n")
+    let last = trim(text.replace(text.replace(rows[len(rows) - 1], "*", ""), ".", ""))
+    if last != "OK" { return false }
+    var out = ""
+    for i in 0..len(rows) - 1 {
+        if i > 0 { out = out + "\n" }
+        out = out + rows[i]
+    }
+    m.reply.body = trim(out)
+    return true
+}
+
+// ---- Le scelte
+
+fn model_of(c: Chats, s: agent.Seat) -> i64 {
+    for i in 0..len(c.services[s.who].models) {
+        if c.services[s.who].models[i].id == s.model { return i }
+    }
+    return -1
+}
+
+// Un posto per il servizio `who`, con l'ultimo modello che si era scelto.
+fn seat_for(c: Chats, who: i64) -> agent.Seat {
+    var s = c.tastes[who]
+    s.who = who
+    s.session = ""
+    s.fork = false
+    if s.model == "" and len(c.services[who].models) > 0 and who == 0 { s.model = c.services[who].models[0].id + "" }
+    if s.level == "" and who == 0 { s.level = "high" }
+    return s
+}
+
+// Sceglie il servizio `who` per il posto `at`. In due devono essere servizi diversi: se è già
+// quello dell'altro, i due si scambiano.
+fn choose(c: Chats, t: mut Talk, at: i64, who: i64) {
+    if t.seats[at].who == who { return }
+    if len(t.seats) == 2 and t.seats[1 - at].who == who {
+        swap(mut t.seats, 0, 1)
+        swap(mut t.runs, 0, 1)
+        return
+    }
+    engine.close(mut t.runs[at])
+    t.runs[at] = agent.idle()
+    t.seats[at] = seat_for(c, who)
+}
+
+// Fa sedere un secondo agente, di un servizio diverso da quello che c'è già.
+fn pair_up(c: Chats, t: mut Talk, who: i64) {
+    if len(t.seats) != 1 or t.seats[0].who == who { return }
+    push(mut t.seats, seat_for(c, who))
+    push(mut t.runs, agent.idle())
+}
+
+fn split_up(t: mut Talk) {
+    if len(t.seats) != 2 { return }
+    engine.close(mut t.runs[1])
+    pop(mut t.seats)
+    pop(mut t.runs)
+    t.round = 0
+}

@@ -1,0 +1,11 @@
+// Dopo `koli build`, su Windows: dà al programma l'icona e il nome dell'app e toglie la
+// finestra nera dietro. `koli run vesti.koli -- koli-studio.exe`
+use env
+
+extern "desktop" {
+    fn dress_program(path: str, name: str) -> !
+}
+
+fn main() {
+    for path in env.args() { try dress_program(path, "koli studio") }
+}

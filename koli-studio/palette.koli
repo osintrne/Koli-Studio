@@ -1,0 +1,188 @@
+// La ricerca: file, conversazioni e comandi in una casella sola.
+use "ui.koli"
+use "field.koli"
+use "find.koli"
+use "syntax.koli"
+use "chat.koli"
+use "box.koli"
+
+struct Row {
+    // 1 un file, 2 una conversazione, 3 un comando.
+    kind: i64,
+    k: i64,
+    name: str,
+    icon: str,
+    note: str,
+}
+
+struct Palette {
+    open: bool,
+    box: field.Field,
+    rows: [Row],
+    pick: i64,
+    seen: str,
+    roll: ui.Scroll,
+}
+
+struct Command {
+    name: str,
+    icon: str,
+    order: str,
+    keys: str,
+}
+
+fn commands() -> [Command] {
+    return [
+        Command(name: "Nuova conversazione", icon: "new", order: "new", keys: "Ctrl N"),
+        Command(name: "Apri un progetto", icon: "folder-new", order: "add-project", keys: "Ctrl O"),
+        Command(name: "Terminale", icon: "terminal", order: "term", keys: "Ctrl J"),
+        Command(name: "Browser", icon: "globe", order: "browser", keys: "Ctrl ⇧ O"),
+        Command(name: "Codice dal vivo", icon: "lsp", order: "live", keys: ""),
+        Command(name: "Modifiche", icon: "review", order: "review-open", keys: "Ctrl G"),
+        Command(name: "Esegui il file aperto", icon: "play", order: "run-now", keys: "F5"),
+        Command(name: "Controlla il progetto", icon: "bug", order: "check", keys: ""),
+        Command(name: "Barra laterale", icon: "sidebar", order: "side", keys: "Ctrl B"),
+        Command(name: "Pannello", icon: "panel", order: "panel", keys: "Ctrl ⇧ B"),
+        Command(name: "Tema chiaro o scuro", icon: "light", order: "theme", keys: ""),
+        Command(name: "Schermo intero", icon: "expand", order: "fullscreen", keys: "F11"),
+    ]
+}
+
+fn new() -> Palette {
+    return Palette(open: false, box: field.new(true), rows: [], pick: 0, seen: "?", roll: ui.scroll())
+}
+
+fn start(u: mut ui.Ui, p: mut Palette, body: str) {
+    p.open = true
+    field.clear(mut p.box)
+    p.box.body = body
+    p.box.at = len(body)
+    p.box.from = p.box.at
+    p.seen = "?"
+    p.pick = 0
+    p.roll = ui.scroll()
+    u.focus = 8000000
+    u.blink = u.now
+    u.menu = 0
+}
+
+fn look(p: mut Palette, files: [str], talks: [chat.Talk]) {
+    if p.seen == p.box.body { return }
+    p.seen = p.box.body
+    p.rows = []
+    p.pick = 0
+    p.roll = ui.scroll()
+    let all = commands()
+    var names: [str] = []
+    for c in all { push(mut names, c.name) }
+    if starts_with(p.seen, ">") {
+        for k in find.best(names, slice(p.seen, 1, len(p.seen)), 20) {
+            push(mut p.rows, Row(kind: 3, k: k, name: all[k].name, icon: all[k].icon, note: all[k].keys))
+        }
+        return
+    }
+    let query = p.seen
+    var titles: [str] = []
+    for t in talks { push(mut titles, t.title) }
+    var most = 6
+    if query == "" { most = 4 }
+    for k in find.best(titles, query, most) {
+        push(mut p.rows, Row(kind: 2, k: k, name: titles[k], icon: "text", note: ""))
+    }
+    if query != "" {
+        for k in find.best(names, query, 3) {
+            // Con poche lettere i comandi somigliano a tutto: solo quelli che le contengono.
+            if find.score(names[k], query) >= 1000 { push(mut p.rows, Row(kind: 3, k: k, name: all[k].name, icon: all[k].icon, note: all[k].keys)) }
+        }
+    }
+    for k in find.best(files, query, 40) {
+        push(mut p.rows, Row(kind: 1, k: k, name: files[k], icon: "", note: ""))
+    }
+}
+
+fn show(u: mut ui.Ui, p: mut Palette, files: [str], talks: [chat.Talk], root: str) {
+    let k = 8000000
+    let born = ui.ease_from(mut u, k + 1, 0.0, ui.flag(p.open), 24.0)
+    if not p.open and born < 0.02 { return }
+    look(mut p, files, talks)
+    let w = min(620.0, u.w - 80.0)
+    let n = len(p.rows)
+    let tall = 36.0
+    let list_h = min(to_f64(n) * tall, tall * 10.0)
+    var h = 56.0
+    if n > 0 { h += list_h + 9.0 }
+    let x = (u.w - w) / 2.0
+    let y = max(48.0, u.h * 0.16) - (1.0 - born) * 10.0
+    // Copre tutto: premere fuori la chiude.
+    ui.raise(mut u, 0.0, 0.0, u.w, u.h)
+    ui.dim(born)
+    ui.rect(0.0, 0.0, u.w, u.h, 0.0, ui.alpha(0, 0.28))
+    if p.open and u.pressed and not ui.within(u.mx, u.my, x, y, w, h) {
+        u.pressed = false
+        close(mut u, mut p)
+    }
+    if p.open {
+        if ui.hit(mut u, 2, 0) { close(mut u, mut p) }
+        if n > 0 {
+            let before = p.pick
+            if ui.hit(mut u, 9, 0) { p.pick = (p.pick + 1) % n }
+            if ui.hit(mut u, 8, 0) { p.pick = (p.pick + n - 1) % n }
+            if before != p.pick {
+                let top = to_f64(p.pick) * tall
+                if top < p.roll.to { p.roll.to = top }
+                if top + tall > p.roll.to + list_h { p.roll.to = top + tall - list_h }
+            }
+        }
+    }
+    ui.sheet(u, x, y, w, h, 18.0)
+    ui.icon("search", x + 28.0, y + 28.0, 18.0, u.t.faint)
+    let done = field.show(mut u, mut p.box, k, x + 48.0, y + 17.0, w - 68.0, 22.0, 0, 15.0, 22.0)
+    if done == 2 and n > 0 {
+        run(mut u, p.rows[p.pick], root)
+        close(mut u, mut p)
+    }
+    if n > 0 {
+        let from = y + 60.0
+        ui.roll(mut u, mut p.roll, k, x, from, w, list_h, to_f64(n) * tall)
+        ui.enter(mut u, x, from, w, list_h)
+        for i in 0..n {
+            let top = from + to_f64(i) * tall - p.roll.at
+            if top + tall < from or top > from + list_h { continue }
+            let middle = top + tall / 2.0
+            if ui.press(mut u, k + 10 + i, x + 8.0, top, w - 16.0, tall) {
+                run(mut u, p.rows[i], root)
+                close(mut u, mut p)
+            }
+            let here = ui.over(u, k + 10 + i, x + 8.0, top, w - 16.0, tall)
+            ui.glow(mut u, k + 10 + i, x + 8.0, top, w - 16.0, tall, 10.0, here or p.pick == i)
+            let r = p.rows[i]
+            if r.kind == 1 {
+                box.file_row(u, r.name, x + 18.0, middle, w - 40.0, u.t.float)
+                continue
+            }
+            ui.icon(r.icon, x + 28.0, middle, 16.0, u.t.soft)
+            ui.line_of(r.name, x + 46.0, middle, w - 160.0, 0, 13.0, u.t.ink, u.t.float)
+            if r.note != "" { ui.write(r.note, x + w - 24.0 - ui.text_width(r.note, 0, 12.0), middle, 0, 12.0, u.t.faint) }
+        }
+        ui.leave(mut u)
+        ui.bar(mut u, mut p.roll, k + 5, x, from, w - 4.0, list_h, to_f64(n) * tall)
+    }
+    ui.undim()
+    ui.lower(mut u)
+}
+
+fn close(u: mut ui.Ui, p: mut Palette) {
+    p.open = false
+    if u.focus == 8000000 { u.focus = 0 }
+}
+
+fn run(u: mut ui.Ui, r: Row, root: str) {
+    if r.kind == 1 {
+        ui.order(mut u, "open", root + "/" + r.name, 0)
+    } else if r.kind == 2 {
+        ui.order(mut u, "talk", "", r.k)
+    } else {
+        let all = commands()
+        ui.order(mut u, all[r.k].order, "", 0)
+    }
+}

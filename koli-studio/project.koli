@@ -1,0 +1,238 @@
+// Un progetto è una cartella. Di quella aperta si conoscono i file e com'erano quando è
+// stata aperta: così si vede cosa è cambiato, chiunque sia stato.
+use fs
+use map
+use time
+use "ui.koli"
+use "diff.koli"
+
+struct Project {
+    path: str,
+    name: str,
+    // Se nella barra laterale si vedono le sue conversazioni.
+    open: bool,
+}
+
+struct Changed {
+    // Il numero del file in `names`.
+    k: i64,
+    name: str,
+    // 0 modificato, 1 nuovo, 2 sparito.
+    kind: i64,
+    what: diff.Change,
+    open: bool,
+}
+
+struct Work {
+    root: str,
+    // I file di adesso, per cercarli.
+    files: [str],
+    // I file conosciuti: il nome, l'impronta, il testo di partenza e che cosa sono:
+    // 0 da leggere, 1 testo, 2 da ignorare, 3 nati dopo.
+    names: [str],
+    stamps: [i64],
+    base: [str],
+    kinds: [i64],
+    index: map.Text,
+    next: i64,
+    weight: i64,
+    changes: [Changed],
+    plus: i64,
+    minus: i64,
+}
+
+fn name_of(path: str) -> str {
+    let name = fs.file_name(path)
+    if name == "" { return path + "" }
+    return name
+}
+
+fn new(path: str) -> Project {
+    return Project(path: path, name: name_of(path), open: true)
+}
+
+fn empty() -> Work {
+    return Work(
+        root: "", files: [], names: [], stamps: [], base: [], kinds: [], index: map.text(),
+        next: 0, weight: 0, changes: [], plus: 0, minus: 0
+    )
+}
+
+// Quanti file di un progetto si tengono d'occhio.
+fn most() -> i64 {
+    return 6000
+}
+
+fn open(root: str) -> Work {
+    var w = empty()
+    w.root = root
+    let names = ui.walk_files(root, most())
+    let stamps = ui.walked_stamps()
+    for i in 0..len(names) {
+        push(mut w.names, names[i])
+        push(mut w.stamps, stamps[i])
+        push(mut w.base, "")
+        push(mut w.kinds, 0)
+        map.set(mut w.index, names[i], i)
+    }
+    w.files = names
+    return w
+}
+
+// Legge i file di partenza un po' alla volta. Ritorna true se ne restano.
+fn learn(w: mut Work) -> bool {
+    let from = time.ticks_ns()
+    while w.next < len(w.names) {
+        let k = w.next
+        w.next += 1
+        if w.kinds[k] == 0 { read_base(mut w, k) }
+        if time.ticks_ns() - from > 3000000 { return true }
+    }
+    return false
+}
+
+fn read_base(w: mut Work, k: i64) {
+    w.kinds[k] = 2
+    let path = w.root + "/" + w.names[k]
+    let size = ui.file_size(path)
+    if size < 0 or size > 400000 or w.weight > 60000000 { return }
+    let body = fs.read_file(path) else return
+    if not is_text(body) { return }
+    w.base[k] = body
+    w.kinds[k] = 1
+    w.weight += len(body)
+}
+
+fn is_text(s: str) -> bool {
+    for i in 0..min(len(s), 2000) {
+        if s[i] == 0 { return false }
+    }
+    return true
+}
+
+// Guarda di nuovo la cartella e rifà la lista di ciò che è cambiato.
+fn scan(w: mut Work) {
+    if w.root == "" { return }
+    // Prima di tutto servono i testi di partenza.
+    while learn(mut w) { }
+    let names = ui.walk_files(w.root, most())
+    let stamps = ui.walked_stamps()
+    var here = array(len(w.names), false)
+    var touched: [i64] = []
+    for i in 0..len(names) {
+        let k = map.get(w.index, names[i]) else -1
+        if k < 0 {
+            let fresh = len(w.names)
+            push(mut w.names, names[i])
+            push(mut w.stamps, stamps[i])
+            push(mut w.base, "")
+            push(mut w.kinds, 3)
+            map.set(mut w.index, names[i], fresh)
+            push(mut touched, fresh)
+            continue
+        }
+        if k < len(here) { here[k] = true }
+        if stamps[i] != w.stamps[k] {
+            w.stamps[k] = stamps[i]
+            if w.kinds[k] != 2 { push(mut touched, k) }
+        }
+    }
+    for k in 0..len(here) {
+        if not here[k] and w.stamps[k] != -1 {
+            w.stamps[k] = -1
+            if w.kinds[k] != 2 { push(mut touched, k) }
+        }
+    }
+    w.files = names
+    for k in touched { compare(mut w, k) }
+    count(mut w)
+}
+
+fn compare(w: mut Work, k: i64) {
+    var kept = true
+    var kind = 0
+    var body = ""
+    if w.stamps[k] == -1 {
+        kind = 2
+        // Un file nato dopo e già sparito non è mai esistito.
+        if w.kinds[k] == 3 { kept = false }
+    } else {
+        body = fs.read_file(w.root + "/" + w.names[k]) else ""
+        if w.kinds[k] == 3 { kind = 1 }
+        if not is_text(body) or len(body) > 400000 { kept = false }
+        if kind == 0 and body == w.base[k] { kept = false }
+    }
+    var open_now = true
+    var out: [Changed] = []
+    var placed = false
+    let change = diff.compare(w.base[k], body, 3)
+    let fresh = Changed(k: k, name: w.names[k], kind: kind, what: change, open: true)
+    for c in w.changes {
+        if c.k != k {
+            push(mut out, copy(c))
+            continue
+        }
+        open_now = c.open
+        if kept {
+            push(mut out, copy(fresh))
+            placed = true
+        }
+    }
+    if kept and not placed { push(mut out, copy(fresh)) }
+    for i in 0..len(out) {
+        if out[i].k == k { out[i].open = open_now }
+    }
+    w.changes = out
+}
+
+fn count(w: mut Work) {
+    w.plus = 0
+    w.minus = 0
+    for i in 0..len(w.changes) {
+        w.plus += w.changes[i].what.plus
+        w.minus += w.changes[i].what.minus
+    }
+}
+
+fn drop_change(w: mut Work, k: i64) {
+    var out: [Changed] = []
+    for c in w.changes {
+        if c.k != k { push(mut out, copy(c)) }
+    }
+    w.changes = out
+    count(mut w)
+}
+
+// Tiene la modifica: da ora in poi il file di partenza è quello di adesso.
+fn accept(w: mut Work, k: i64) {
+    if w.stamps[k] == -1 {
+        w.base[k] = ""
+        w.kinds[k] = 3
+    } else {
+        let body = fs.read_file(w.root + "/" + w.names[k]) else ""
+        w.base[k] = body
+        w.kinds[k] = 1
+    }
+    drop_change(mut w, k)
+}
+
+// Rimette il file com'era. Ritorna false se il disco non lo permette.
+fn revert(w: mut Work, k: i64) -> bool {
+    let path = w.root + "/" + w.names[k]
+    if w.kinds[k] == 3 {
+        fs.remove_file(path) else return false
+        w.stamps[k] = -1
+    } else {
+        fs.write_file(path, w.base[k]) else return false
+        w.stamps[k] = ui.file_stamp(path) else 0
+    }
+    drop_change(mut w, k)
+    return true
+}
+
+fn change_of(w: Work, path: str) -> i64 {
+    for i in 0..len(w.changes) {
+        if w.root + "/" + w.changes[i].name == path { return i }
+    }
+    return -1
+}

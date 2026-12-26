@@ -1,0 +1,5 @@
+// Come si usa l'app: è la risposta di `/help`.
+
+fn body() -> str {
+    return "Claude Code, Codex e Antigravity lavorano **davvero** nella cartella che scegli: creano file, li modificano ed eseguono comandi sul tuo computer. Ciò che scrivono si vede nascere a destra.\n\n| Tasto | Cosa fa |\n|---|---|\n| `/` | tutti i comandi |\n| `@` | cita un file |\n| `!` | un comando nel terminale |\n| `Ctrl K` | cerca file, conversazioni e comandi |\n| `Ctrl J` | terminale |\n| `Ctrl ⇧ O` | browser |\n| `Ctrl G` | cosa è cambiato |\n| `Ctrl V` | incolla anche un'immagine |\n| `⇧ Tab` | cambia i permessi |\n| `Esc` | ferma l'agente |\n| `F5` | esegue il file koli aperto |"
+}

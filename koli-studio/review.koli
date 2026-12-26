@@ -1,0 +1,172 @@
+// Le modifiche del progetto, file per file: si tengono o si rimettono com'erano.
+use text
+use "ui.koli"
+use "syntax.koli"
+use "project.koli"
+
+struct View {
+    roll: ui.Scroll,
+    // Il file da portare in vista al prossimo disegno.
+    seek: str,
+    // Cosa sta per tornare com'era, e da quando: si conferma premendo ancora. -2 è tutto.
+    armed: i64,
+    since: f64,
+}
+
+fn new() -> View {
+    return View(roll: ui.scroll(), seek: "", armed: -1, since: 0.0)
+}
+
+fn head() -> f64 {
+    return 44.0
+}
+
+fn row_high(kind: i64) -> f64 {
+    if kind == 3 { return 26.0 }
+    return 20.0
+}
+
+fn block_high(c: project.Changed) -> f64 {
+    if not c.open { return head() }
+    var h = head() + 8.0
+    for r in c.what.rows { h += row_high(r.kind) }
+    return h
+}
+
+// Un pulsante che chiede conferma: la prima volta si accende, la seconda fa.
+fn risky(u: mut ui.Ui, v: mut View, k: i64, what: i64, x: f64, y: f64) -> bool {
+    var name = "undo"
+    var tone = u.t.soft
+    if v.armed == what {
+        name = "replay"
+        tone = u.t.bad
+        ui.rect(x - 14.0, y - 14.0, 28.0, 28.0, 8.0, ui.alpha(u.t.bad, 0.16))
+        u.again = min(u.again, 2600.0 - (u.now - v.since))
+        if u.now - v.since > 2500.0 { v.armed = -1 }
+    }
+    if ui.button_sized(mut u, k, name, x, y, 28.0, 17.0, tone) {
+        if v.armed == what {
+            v.armed = -1
+            return true
+        }
+        v.armed = what
+        v.since = u.now
+    }
+    return false
+}
+
+fn show(u: mut ui.Ui, v: mut View, w: mut project.Work, x: f64, y: f64, wide: f64, h: f64) {
+    let k = ui.id(30, 0)
+    let n = len(w.changes)
+    if n == 0 {
+        ui.icon("done", x + wide / 2.0, y + h / 2.0, 40.0, ui.alpha(u.t.ink, 0.14))
+        return
+    }
+    // In cima il totale e le due scelte per tutti.
+    let top_h = 48.0
+    let middle = y + 25.0
+    let plus = "+" + to_str(w.plus)
+    let minus = "−" + to_str(w.minus)
+    ui.write(plus, x + 20.0, middle, 1, 13.5, u.t.good)
+    ui.write(minus, x + 28.0 + ui.text_width(plus, 1, 13.5), middle, 1, 13.5, u.t.bad)
+    if risky(mut u, mut v, k + 1, -2, x + wide - 62.0, middle) { ui.order(mut u, "revert-all", "", 0) }
+    if ui.button_sized(mut u, k + 2, "check", x + wide - 28.0, middle, 28.0, 18.0, u.t.good) { ui.order(mut u, "accept-all", "", 0) }
+    let from = y + top_h
+    let room = h - top_h
+    var total = 0.0
+    for i in 0..n {
+        if w.changes[i].name == v.seek {
+            v.roll.to = total
+            w.changes[i].open = true
+        }
+        total += block_high(w.changes[i]) + 10.0
+    }
+    v.seek = ""
+    total += 6.0
+    ui.roll(mut u, mut v.roll, k, x, from, wide, room, total)
+    ui.enter(mut u, x, from, wide, room)
+    var at = from - v.roll.at
+    for i in 0..n {
+        let size = block_high(w.changes[i])
+        if at + size > from and at < from + room { block(mut u, mut v, mut w.changes[i], k + 1000 + i * 10, x + 14.0, at, wide - 28.0, from, from + room) }
+        at += size + 10.0
+    }
+    if v.roll.at > 1.0 { ui.fade(x, from, wide, 14.0, u.t.card, ui.alpha(u.t.card, 0.0), true) }
+    ui.leave(mut u)
+    ui.bar(mut u, mut v.roll, k + 5, x, from, wide, room, total)
+}
+
+fn block(u: mut ui.Ui, v: mut View, c: mut project.Changed, k: i64, x: f64, y: f64, w: f64, top: f64, bottom: f64) {
+    let h = block_high(c)
+    let middle = y + 22.0
+    // Ogni file sta su un suo fondo: è quello che lo separa dagli altri.
+    let back = ui.cover(u.t.card, ui.alpha(u.t.ink, 0.045))
+    ui.rect(x, y, w, h, 13.0, back)
+    let near = ui.over(u, k + 3, x, y, w - 76.0, head())
+    ui.glow(mut u, k + 6, x, y, w, head(), 13.0, near)
+    if risky(mut u, mut v, k + 1, c.k, x + w - 56.0, middle) { ui.order(mut u, "revert", c.name, c.k) }
+    if ui.button_sized(mut u, k + 2, "check", x + w - 24.0, middle, 28.0, 17.0, u.t.soft) { ui.order(mut u, "accept", c.name, c.k) }
+    if ui.press(mut u, k + 3, x, y, w - 76.0, head()) {
+        if u.clicks == 2 {
+            ui.order(mut u, "open-changed", c.name, 0)
+        } else {
+            c.open = not c.open
+        }
+    }
+    let turn = ui.ease(mut u, k + 4, ui.flag(c.open), 20.0)
+    ui.icon_turned("right", x + 18.0, middle, 16.0, u.t.faint, turn * 90.0)
+    ui.icon(syntax.icon_of(c.name), x + 40.0, middle, 16.0, u.t.leaf)
+    let slash = text.last_index_of(c.name, "/") else -1
+    let name = slice(c.name, slash + 1, len(c.name))
+    var tone = u.t.ink
+    if c.kind == 2 { tone = u.t.faint }
+    var left = x + 57.0
+    let limit = x + w - 170.0
+    let wide = min(ui.text_width(name, 0, 13.0), max(20.0, limit - left))
+    ui.line_of(name, left, middle, wide + 1.0, 0, 13.0, tone, back)
+    left += wide + 10.0
+    // Un file che non c'è più.
+    if c.kind == 2 {
+        ui.icon("delete", left + 6.0, middle, 14.0, u.t.bad)
+        left += 22.0
+    }
+    if slash > 0 and limit - left > 40.0 { ui.line_of(slice(c.name, 0, slash), left, middle, limit - left, 0, 12.0, u.t.faint, back) }
+    let a = "+" + to_str(c.what.plus)
+    let b = "−" + to_str(c.what.minus)
+    let used = ui.text_width(a, 0, 12.5) + 6.0 + ui.text_width(b, 0, 12.5)
+    let right = x + w - 80.0 - used
+    ui.write(a, right, middle, 0, 12.5, u.t.good)
+    ui.write(b, right + ui.text_width(a, 0, 12.5) + 6.0, middle, 0, 12.5, u.t.bad)
+    if not c.open { return }
+    let lang = syntax.language(c.name)
+    var at = y + head()
+    let text_x = x + 60.0
+    ui.enter(mut u, x, max(top, y + head()), w, max(0.0, min(bottom, y + h - 2.0) - max(top, y + head())))
+    for r in c.what.rows {
+        let size = row_high(r.kind)
+        if at + size < top {
+            at += size
+            continue
+        }
+        if at > bottom { break }
+        let line = at + size / 2.0
+        if r.kind == 3 {
+            ui.icon("more", x + 33.0, line, 15.0, u.t.faint)
+        } else {
+            var label = to_str(r.fresh + 1)
+            if r.kind == 1 {
+                ui.rect(x, at, w, size, 0.0, ui.alpha(u.t.good, 0.13))
+            }
+            if r.kind == 2 {
+                label = to_str(r.old + 1)
+                ui.rect(x, at, w, size, 0.0, ui.alpha(u.t.bad, 0.13))
+            }
+            ui.write(label, x + 44.0 - ui.text_width(label, 3, 11.0), line, 3, 11.0, u.t.faint)
+            let body = slice(r.body, 0, min(len(r.body), 600))
+            let p = syntax.paint(body, lang, 0, u.t)
+            ui.write_spans(body, text_x, line, 3, 12.5, u.t.ink, p.spans)
+        }
+        at += size
+    }
+    ui.leave(mut u)
+}
