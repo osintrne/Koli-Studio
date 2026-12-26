@@ -6,13 +6,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/tempestrimuru0/koli-studio/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/tempestrimuru0/koli-studio?style=for-the-badge&logo=github&logoColor=white&label=stars&labelColor=16161a&color=3d3d4a"></a>
-  <a href="https://github.com/tempestrimuru0/koli-studio/forks"><img alt="Forks" src="https://img.shields.io/github/forks/tempestrimuru0/koli-studio?style=for-the-badge&logo=git&logoColor=white&label=forks&labelColor=16161a&color=3d3d4a"></a>
-  <a href="https://github.com/tempestrimuru0/koli-studio/issues"><img alt="Issues" src="https://img.shields.io/github/issues/tempestrimuru0/koli-studio?style=for-the-badge&label=issues&labelColor=16161a&color=3d3d4a"></a>
-  <a href="https://github.com/tempestrimuru0/koli-studio/commits"><img alt="Last commit" src="https://img.shields.io/github/last-commit/tempestrimuru0/koli-studio?style=for-the-badge&label=last%20commit&labelColor=16161a&color=3d3d4a"></a>
+  <a href="https://github.com/tempestrimuru0/koli/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/tempestrimuru0/koli?style=for-the-badge&logo=github&logoColor=white&label=stars&labelColor=16161a&color=3d3d4a"></a>
+  <a href="https://github.com/tempestrimuru0/koli/forks"><img alt="Forks" src="https://img.shields.io/github/forks/tempestrimuru0/koli?style=for-the-badge&logo=git&logoColor=white&label=forks&labelColor=16161a&color=3d3d4a"></a>
+  <a href="https://github.com/tempestrimuru0/koli/issues"><img alt="Issues" src="https://img.shields.io/github/issues/tempestrimuru0/koli?style=for-the-badge&label=issues&labelColor=16161a&color=3d3d4a"></a>
+  <a href="https://github.com/tempestrimuru0/koli/commits"><img alt="Last commit" src="https://img.shields.io/github/last-commit/tempestrimuru0/koli?style=for-the-badge&label=last%20commit&labelColor=16161a&color=3d3d4a"></a>
   <br>
-  <a href="https://github.com/tempestrimuru0/koli-studio/releases/latest"><img alt="Downloads" src="https://img.shields.io/github/downloads/tempestrimuru0/koli-studio/total?style=for-the-badge&label=downloads&labelColor=16161a&color=3d3d4a"></a>
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/tempestrimuru0/koli-studio?style=for-the-badge&label=license&labelColor=16161a&color=3d3d4a"></a>
+  <a href="https://github.com/tempestrimuru0/koli/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/tempestrimuru0/koli/total?style=for-the-badge&label=downloads&labelColor=16161a&color=3d3d4a"></a>
+  <a href="https://github.com/tempestrimuru0/koli/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/github/license/tempestrimuru0/koli?style=for-the-badge&label=license&labelColor=16161a&color=3d3d4a"></a>
   <a href="#get-it"><img alt="Windows and Linux" src="https://img.shields.io/badge/runs%20on-windows%20%2B%20linux-3d3d4a?style=for-the-badge&labelColor=16161a"></a>
   <a href="https://github.com/tempestrimuru0/koli/releases"><img alt="Written in koli" src="https://img.shields.io/badge/written%20in-koli-2f6bff?style=for-the-badge&labelColor=16161a"></a>
 </p>
