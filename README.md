@@ -1,7 +1,7 @@
 <h1 align="center">koli studio</h1>
 
 <p align="center">
-  <b>One desktop app for Claude Code, Codex and Antigravity, written in <a href="https://github.com/tempestrimuru0/koli">koli</a>.</b><br>
+  <b>One desktop app for Claude Code, Codex and Antigravity, written in <a href="https://github.com/tempestrimuru0/koli/releases">koli</a>.</b><br>
   koli is a very fast language. I used it to build a whole app, to test how fast it really is.
 </p>
 
@@ -14,7 +14,7 @@
   <a href="https://github.com/tempestrimuru0/koli-studio/releases/latest"><img alt="Downloads" src="https://img.shields.io/github/downloads/tempestrimuru0/koli-studio/total?style=for-the-badge&label=downloads&labelColor=16161a&color=3d3d4a"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/tempestrimuru0/koli-studio?style=for-the-badge&label=license&labelColor=16161a&color=3d3d4a"></a>
   <a href="#get-it"><img alt="Windows and Linux" src="https://img.shields.io/badge/runs%20on-windows%20%2B%20linux-3d3d4a?style=for-the-badge&labelColor=16161a"></a>
-  <a href="https://github.com/tempestrimuru0/koli"><img alt="Written in koli" src="https://img.shields.io/badge/written%20in-koli-2f6bff?style=for-the-badge&labelColor=16161a"></a>
+  <a href="https://github.com/tempestrimuru0/koli/releases"><img alt="Written in koli" src="https://img.shields.io/badge/written%20in-koli-2f6bff?style=for-the-badge&labelColor=16161a"></a>
 </p>
 
 <img src="docs/studio.webp" width="100%" alt="koli studio builds a timer from an empty folder: the agent thinks, the code appears live on the right, then the page opens in the built-in browser">
